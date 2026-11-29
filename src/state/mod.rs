@@ -29,6 +29,7 @@ pub mod maintenance;
 pub mod merger;
 pub mod route_cache;
 pub mod secrets;
+pub mod settings_secrets;
 pub mod state;
 pub mod store;
 pub mod store_local;

@@ -22,6 +22,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 use crate::state::store::*;
+use isabelle_dm::data_model::item::Item;
 use log::info;
 use std::env;
 use std::fs;
@@ -33,6 +34,22 @@ use std::thread;
 use std::time::Duration;
 
 /// Sync specific entry with google
+/// The Google OAuth client JSON: from the secret store, and from the
+/// settings only for data an older version wrote (see
+/// `state::settings_secrets`, which moves it at start).
+fn google_client(srv: &crate::state::data::Data, settings: &Item) -> String {
+    let stored = {
+        let guard = srv.secrets.lock();
+        guard
+            .as_ref()
+            .and_then(|s| s.get_by_name(crate::state::settings_secrets::GCAL_SECRET))
+    };
+    match stored {
+        Some(i) => i.safe_str(crate::state::settings_secrets::GCAL_CLIENT_FIELD, ""),
+        None => settings.safe_str("sync_google_creds", ""),
+    }
+}
+
 pub async fn sync_with_google(
     srv: &crate::state::data::Data,
     add: bool,
@@ -41,7 +58,7 @@ pub async fn sync_with_google(
 ) {
     let settings = srv.rw.get_settings().await;
     if !settings.safe_bool("sync_google_cal", false)
-        || settings.safe_str("sync_google_creds", "") == ""
+        || google_client(srv, &settings).is_empty()
         || settings.safe_str("sync_google_email", "") == ""
         || settings.safe_str("sync_google_cal_name", "") == ""
     {
@@ -56,7 +73,7 @@ pub async fn sync_with_google(
     let pickle = srv.rw.get_pickle().await;
     let mut file = File::create(creds.clone()).unwrap();
 
-    write!(file, "{}", settings.strs["sync_google_creds"].clone()).ok();
+    write!(file, "{}", google_client(srv, &settings)).ok();
 
     info!("gcal: synchronizing entry...");
     /* Run google calendar sync */
@@ -86,7 +103,7 @@ pub async fn sync_with_google(
 pub async fn init_google(srv: &crate::state::data::Data) -> String {
     let settings = srv.rw.get_settings().await;
     if !settings.safe_bool("sync_google_cal", false)
-        || settings.safe_str("sync_google_creds", "") == ""
+        || google_client(srv, &settings).is_empty()
         || settings.safe_str("sync_google_email", "") == ""
         || settings.safe_str("sync_google_cal_name", "") == ""
     {
@@ -105,7 +122,7 @@ pub async fn init_google(srv: &crate::state::data::Data) -> String {
     }
 
     let mut file = File::create(creds.clone()).unwrap();
-    write!(file, "{}", settings.strs["sync_google_creds"].clone()).ok();
+    write!(file, "{}", google_client(srv, &settings)).ok();
 
     info!("Syncing entry with Google...");
     /* Run google calendar sync */
@@ -131,9 +148,7 @@ pub async fn init_google(srv: &crate::state::data::Data) -> String {
 /// Authenticate Google
 pub async fn auth_google(srv: &crate::state::data::Data) -> String {
     let settings = srv.rw.get_settings().await;
-    if !settings.safe_bool("sync_google_cal", false)
-        || settings.safe_str("sync_google_creds", "") == ""
-    {
+    if !settings.safe_bool("sync_google_cal", false) || google_client(srv, &settings).is_empty() {
         info!("Don't auth with google");
         return "no_auth".to_string();
     }
@@ -149,7 +164,7 @@ pub async fn auth_google(srv: &crate::state::data::Data) -> String {
     }
 
     let mut file = File::create(creds.clone()).unwrap();
-    write!(file, "{}", settings.strs["sync_google_creds"].clone()).ok();
+    write!(file, "{}", google_client(srv, &settings)).ok();
 
     info!("Authentication with Google...");
     /* Run google calendar sync */
@@ -192,9 +207,7 @@ pub async fn auth_google_end(
 ) -> String {
     let settings = srv.rw.get_settings().await;
     info!("Ending Google authentication...");
-    if !settings.safe_bool("sync_google_cal", false)
-        || settings.safe_str("sync_google_creds", "") == ""
-    {
+    if !settings.safe_bool("sync_google_cal", false) || google_client(srv, &settings).is_empty() {
         info!("Don't auth with google");
         return "no_auth".to_string();
     }
@@ -212,7 +225,7 @@ pub async fn auth_google_end(
     }
 
     let mut file = File::create(creds.clone()).unwrap();
-    write!(file, "{}", settings.strs["sync_google_creds"].clone()).ok();
+    write!(file, "{}", google_client(srv, &settings)).ok();
 
     info!("Finish Authentication with Google...");
     /* Run google calendar sync */

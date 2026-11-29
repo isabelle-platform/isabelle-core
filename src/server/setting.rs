@@ -77,6 +77,29 @@ pub async fn setting_edit(
         itm.merge(&new_itm);
     }
 
+    // No password is kept in the settings: whatever a client sent in the
+    // secret fields goes to the store, and the settings keep the rest.
+    {
+        let mut secrets = srv.secrets.lock();
+        if let Some(store) = secrets.as_mut() {
+            if let Err(e) = crate::state::settings_secrets::adopt(&mut itm, store) {
+                error!("Settings: could not store the secrets they carried: {}", e);
+                return HttpResponse::InternalServerError().body(
+                    serde_json::to_string(&ProcessResult {
+                        succeeded: false,
+                        error: "Could not store the credentials".to_string(),
+                        data: HashMap::new(),
+                    })
+                    .unwrap(),
+                );
+            }
+        } else {
+            for k in crate::state::settings_secrets::SECRET_SETTINGS {
+                itm.strs.remove(k);
+            }
+        }
+    }
+
     // Set settings. A write that did not reach disk must not be reported as
     // an edit — the admin would go away believing the change took, and the
     // next read would still serve the old values.

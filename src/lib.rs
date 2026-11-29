@@ -395,6 +395,31 @@ where
         }
         info!("Plugins: {} registered", plugin_count);
 
+        // Passwords older versions left in the settings go to the store.
+        {
+            let mut settings = srv.rw.get_settings().await.clone();
+            let moved = {
+                let mut secrets = srv.secrets.lock();
+                match secrets.as_mut() {
+                    Some(store) => crate::state::settings_secrets::adopt(&mut settings, store),
+                    None => Ok(false),
+                }
+            };
+            match moved {
+                Ok(true) => {
+                    if srv.rw.set_settings(settings).await {
+                        info!("Settings: moved the credentials they held into the secret store");
+                    } else {
+                        log::error!(
+                            "Settings: credentials stored, but the settings could not be rewritten"
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => log::error!("Settings: could not move credentials into the store: {}", e),
+            }
+        }
+
         // Perform initialization checks, etc.
         info!("Flow: performing initialization checks");
         srv.init_checks().await;
