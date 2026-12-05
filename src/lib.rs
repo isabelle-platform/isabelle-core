@@ -233,6 +233,28 @@ fn cors_middleware(pub_url: &str, extra_origins: &[String], dev_mode: bool) -> C
     cors
 }
 
+/// Make aws-lc-rs the TLS provider of the whole process, before anything
+/// opens a connection.
+///
+/// Its default key exchange is the hybrid post-quantum X25519MLKEM768, with
+/// classical X25519 kept for servers that do not offer it. ring, which the
+/// TLS features of reqwest, lettre and ldap3 would pick otherwise, has no
+/// ML-KEM at all. Each of those asks for the process default first and only
+/// falls back to ring when none is installed, so installing one here changes
+/// every outgoing connection the core and its plugins make: AI providers,
+/// the releases portal, Git hosts, mail, directory sign-in.
+///
+/// A second call, or a shell that installed a provider of its own first,
+/// leaves the installed one in place.
+fn install_tls_provider() {
+    if rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .is_err()
+    {
+        log::info!("TLS: a crypto provider was already installed; keeping it");
+    }
+}
+
 /// Run the Isabelle core HTTP server. The `setup` closure is invoked once
 /// during startup, after `CoreHandle` is available but before the HTTP
 /// server starts accepting requests, so per-deployment shell binaries can
@@ -245,6 +267,8 @@ where
     let args = Args::parse();
 
     env_logger::init();
+
+    install_tls_provider();
 
     // Routes: they must be collected here in order to be set up in Actix
     let mut new_routes: HashMap<String, String> = HashMap::new();
@@ -701,6 +725,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After start every TLS client of the process offers the hybrid
+    /// post-quantum group first, and keeps X25519 for servers without it.
+    #[test]
+    fn installed_tls_provider_prefers_post_quantum_key_exchange() {
+        install_tls_provider();
+        let provider =
+            rustls::crypto::CryptoProvider::get_default().expect("a provider is installed");
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+        assert!(groups.contains(&rustls::NamedGroup::X25519));
+    }
 
     /// The `Origin` header carries scheme, host and port — never a path and
     /// never a trailing slash — so configuration written as a URL has to be
