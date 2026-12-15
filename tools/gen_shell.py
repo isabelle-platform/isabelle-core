@@ -68,7 +68,9 @@ def load_dbg_overrides(flavour_json: Path) -> dict[str, Path]:
     """Load the optional `<flavour>.dbg` file sitting next to the flavour JSON.
 
     It is a JSON object mapping plugin name -> local filesystem path; each
-    listed plugin is built from that checkout instead of its git tag. Relative
+    listed plugin is built from that checkout instead of its git tag. A name
+    that is not a plugin of the flavour (`isabelle-plugin-api`) patches that
+    crate for core and every plugin. Relative
     paths are resolved against the `.dbg` file's directory. For local
     debugging only — it must never be committed.
     """
@@ -143,6 +145,19 @@ def render(
     for k, v in subs.items():
         cargo = cargo.replace(k, v)
         main = main.replace(k, v)
+
+    # An override naming a crate that is not a plugin of the flavour - the
+    # plugin API, say - patches it for the whole build. Only the root
+    # manifest's [patch] counts, so core and every plugin then build against
+    # that one checkout.
+    plugin_names = {p["name"] for p in plugins}
+    for name, path in overrides.items():
+        if name in plugin_names:
+            continue
+        cargo += (
+            f'\n[patch."https://github.com/isabelle-platform/{name}"]\n'
+            f'{name} = {{ path = "{path}" }}\n'
+        )
     return cargo, main
 
 
