@@ -553,6 +553,19 @@ async fn finish(
         );
         return refuse(srv, &flow.next, Refusal::Failed);
     }
+    crate::server::audit::record_req(
+        srv,
+        &req,
+        crate::server::audit::Event::new(
+            "auth.login",
+            match &record {
+                Some(r) => crate::server::audit::Actor::user(r),
+                None => crate::server::audit::Actor::anonymous(&identity.email),
+            },
+        )
+        .detail("provider", serde_json::json!(provider.display_name())),
+    )
+    .await;
     let generation = record.as_ref().map(session_generation).unwrap_or(0);
     if let Err(e) = req
         .get_session()

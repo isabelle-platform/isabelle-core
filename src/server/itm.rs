@@ -67,10 +67,7 @@ pub async fn itm_edit(
     };
     // Credentials are not items. See `api_token::hidden_from_item_api`.
     if crate::server::api_token::hidden_from_item_api(&mc.collection) {
-        error!(
-            "Refusing a write of {} through the item API",
-            crate::server::api_token::COLLECTION
-        );
+        error!("Refusing a write of {} through the item API", mc.collection);
         return HttpResponse::Forbidden().into();
     }
 
@@ -202,6 +199,36 @@ pub async fn itm_edit(
             );
         }
         info!("Collection {} element {} set", mc.collection, r);
+        {
+            let fields = crate::server::audit::changed_fields(old_itm.as_ref(), &itm_clone);
+            let mut label = crate::server::audit::label_of(&itm_clone);
+            if label.is_empty() {
+                label = old_itm
+                    .as_ref()
+                    .map(crate::server::audit::label_of)
+                    .unwrap_or_default();
+            }
+            let action = match (mc.collection.as_str(), old_itm.is_some()) {
+                ("user", true) => "user.edit",
+                ("user", false) => "user.create",
+                (_, true) => "item.edit",
+                (_, false) => "item.create",
+            };
+            crate::server::audit::record_req(
+                srv,
+                &req,
+                crate::server::audit::Event::new(action, crate::server::audit::Actor::of(&usr))
+                    .target(&mc.collection, r, &label)
+                    .workspace(workspace_of(
+                        &mc.collection,
+                        r,
+                        &itm_clone,
+                        old_itm.as_ref(),
+                    ))
+                    .detail("fields", serde_json::json!(fields)),
+            )
+            .await;
+        }
 
         // Editing your own account must not sign you out mid-flow (the
         // first-run wizard changes name, e-mail and password). Two things in a
@@ -281,6 +308,24 @@ pub async fn itm_edit(
     return HttpResponse::BadRequest().into();
 }
 
+/// The project a record belongs to, for the audit log: itself, when it is
+/// one, or the workspace it names.
+fn workspace_of(collection: &str, id: u64, itm: &Item, old: Option<&Item>) -> u64 {
+    if collection == "workspace" {
+        return id;
+    }
+    for i in std::iter::once(itm).chain(old) {
+        let w = i.safe_u64("workspace", 0);
+        if w != 0 {
+            return w;
+        }
+        if let Some(w) = i.strids.get("workspace").and_then(|v| v.first()) {
+            return *w;
+        }
+    }
+    0
+}
+
 /// Action that is called on removing the item. This function calls
 /// all necessary hooks and actually performs removal.
 pub async fn itm_del(user: Identity, data: web::Data<State>, req: HttpRequest) -> HttpResponse {
@@ -299,7 +344,7 @@ pub async fn itm_del(user: Identity, data: web::Data<State>, req: HttpRequest) -
     if crate::server::api_token::hidden_from_item_api(&mc.collection) {
         error!(
             "Refusing a delete of {} through the item API",
-            crate::server::api_token::COLLECTION
+            mc.collection
         );
         return HttpResponse::Forbidden().into();
     }
@@ -357,6 +402,23 @@ pub async fn itm_del(user: Identity, data: web::Data<State>, req: HttpRequest) -
 
         if srv.rw.del_item(&mc.collection, itm.id).await {
             info!("Collection {} element {} removed", mc.collection, itm.id);
+            let empty = Item::new();
+            let old = old_itm.as_ref().unwrap_or(&empty);
+            crate::server::audit::record_req(
+                srv,
+                &req,
+                crate::server::audit::Event::new(
+                    if mc.collection == "user" {
+                        "user.delete"
+                    } else {
+                        "item.delete"
+                    },
+                    crate::server::audit::Actor::of(&usr),
+                )
+                .target(&mc.collection, itm.id, &crate::server::audit::label_of(old))
+                .workspace(workspace_of(&mc.collection, itm.id, old, None)),
+            )
+            .await;
         }
 
         /* call post edit hooks */
@@ -409,10 +471,7 @@ pub async fn itm_list(
     // records hold the hash every presented token is checked against, and
     // `/api_token/list` is the read that exists for them.
     if crate::server::api_token::hidden_from_item_api(&lq.collection) {
-        error!(
-            "Refusing a read of {} through the item API",
-            crate::server::api_token::COLLECTION
-        );
+        error!("Refusing a read of {} through the item API", lq.collection);
         return HttpResponse::Forbidden().into();
     }
 

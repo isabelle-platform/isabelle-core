@@ -286,6 +286,15 @@ async fn handle_message(state: &State, msg: CoreMessage) {
             let _ = reply.send(system_secret_del(&srv, &name));
         }
 
+        // -------- Audit log --------
+        CoreMessage::AuditRecord { event } => {
+            crate::server::audit::record_item(&srv, event).await;
+        }
+        CoreMessage::AuditList { query, reply } => {
+            let q = serde_qs::from_str::<crate::server::audit::Query>(&query).unwrap_or_default();
+            let _ = reply.send(crate::server::audit::list_json(&srv, &q).await);
+        }
+
         // -------- Features --------
         CoreMessage::FeaturesGetAll { reply } => {
             // The whole document, descriptors included. The HTTP API serves

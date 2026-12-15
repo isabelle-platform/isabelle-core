@@ -77,6 +77,18 @@ pub async fn setting_edit(
         itm.merge(&new_itm);
     }
 
+    // What the edit touched, by key, before the secrets are taken out. The
+    // audit log's own keys are not this route's: `/audit/settings` sets them,
+    // and the delivery and retention state is the server's. Whatever a client
+    // sent for them is replaced by what is stored, so a page saving the copy
+    // it loaded a while ago neither rewinds the SIEM delivery nor lets an
+    // administrator skip events past the SIEM.
+    let keys: Vec<String> = crate::server::audit::settings_keys(&itm)
+        .into_iter()
+        .filter(|k| !crate::server::audit::owned_key(k))
+        .collect();
+    crate::server::audit::keep_owned(&srv.rw.get_settings().await, &mut itm);
+
     // No password is kept in the settings: whatever a client sent in the
     // secret fields goes to the store, and the settings keep the rest.
     {
@@ -116,6 +128,13 @@ pub async fn setting_edit(
     }
 
     info!("Settings edited");
+    crate::server::audit::record_req(
+        srv,
+        &req,
+        crate::server::audit::Event::new("settings.edit", crate::server::audit::Actor::of(&usr))
+            .detail("keys", serde_json::json!(keys)),
+    )
+    .await;
 
     return HttpResponse::Ok().body(
         serde_json::to_string(&ProcessResult {

@@ -22,6 +22,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 pub mod api_token;
+pub mod audit;
 pub mod auth_config;
 pub mod captcha;
 pub mod feature;

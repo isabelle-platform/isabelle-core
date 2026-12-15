@@ -114,8 +114,12 @@ const SECRET_BYTES: usize = 32;
 /// Tokens are made by `/api_token/issue`, ended by `/api_token/revoke`, and
 /// listed by `/api_token/list`, which returns what a person needs to manage
 /// them and never the hash.
+///
+/// The audit log is hidden the same way: an administrator who could edit or
+/// delete its records through the item API could rewrite the record of what
+/// they did. Its own read is `/audit/list`; nothing writes it but the server.
 pub fn hidden_from_item_api(collection: &str) -> bool {
-    collection == COLLECTION
+    collection == COLLECTION || collection == crate::server::audit::COLLECTION
 }
 
 /// A token as presented by a caller, split into the part that finds the record

@@ -143,6 +143,13 @@ pub struct Data {
     /// same reason `internals.js` is: it is an installation decision, not a
     /// runtime one. Nothing here ever writes the file — see `state::features`.
     pub features: Mutex<Arc<Features>>,
+
+    /// The audit log's chain tail. An async lock, held across the write, so
+    /// two events never claim the same predecessor. See `server::audit`.
+    pub audit: tokio::sync::Mutex<crate::server::audit::Chain>,
+    /// Wakes the SIEM delivery loop when its settings change, so a new
+    /// address is tried now rather than after the loop's back-off.
+    pub audit_wake: tokio::sync::Notify,
 }
 
 impl Data {
@@ -175,6 +182,8 @@ impl Data {
             core_handle: OnceLock::new(),
             route_cache: Mutex::new(Arc::new(RouteCache::default())),
             features: Mutex::new(Arc::new(Features::new())),
+            audit: tokio::sync::Mutex::new(Default::default()),
+            audit_wake: tokio::sync::Notify::new(),
         }
     }
 

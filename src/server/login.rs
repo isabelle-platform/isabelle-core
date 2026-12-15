@@ -252,12 +252,34 @@ pub async fn login(
         // be worth very little if an unrelated system could undo it.
         Local::Inactive => {
             info!("User {} is inactive, couldn't log in", lu.username);
+            crate::server::audit::record_req(
+                srv,
+                &req,
+                crate::server::audit::Event::new(
+                    "auth.login",
+                    crate::server::audit::Actor::anonymous(&lu.username),
+                )
+                .outcome(crate::server::audit::Outcome::Denied)
+                .detail("reason", serde_json::json!("inactive")),
+            )
+            .await;
             return ok_json(false, "User is inactive");
         }
         Local::NotAuthenticated => match directory_login(srv, &lu).await {
             Ok(Some(itm)) => itm,
             Ok(None) => {
                 error!("Invalid credentials for {}", lu.username);
+                crate::server::audit::record_req(
+                    srv,
+                    &req,
+                    crate::server::audit::Event::new(
+                        "auth.login",
+                        crate::server::audit::Actor::anonymous(&lu.username),
+                    )
+                    .outcome(crate::server::audit::Outcome::Failed)
+                    .detail("reason", serde_json::json!("invalid credentials")),
+                )
+                .await;
                 return ok_json(false, "Invalid login/password");
             }
             Err(msg) => return ok_json(false, msg),
@@ -302,6 +324,20 @@ pub async fn login(
     logged.set_u64("otp_attempts", 0);
     srv.rw.set_item("user", &logged, true).await;
     info!("Logged in as {}", lu.username);
+    crate::server::audit::record_req(
+        srv,
+        &req,
+        crate::server::audit::Event::new(
+            "auth.login",
+            crate::server::audit::Actor::user(&itm_real),
+        )
+        .target(
+            "user",
+            itm_real.id,
+            &crate::server::audit::label_of(&itm_real),
+        ),
+    )
+    .await;
 
     return ok_json(true, "");
 }
@@ -440,6 +476,15 @@ pub async fn logout(
     if let Ok(principal) = _user.id() {
         if let Some(usr) = get_user(srv, principal).await {
             bump_session_generation(srv, &usr).await;
+            crate::server::audit::record_req(
+                srv,
+                &_request,
+                crate::server::audit::Event::new(
+                    "auth.logout",
+                    crate::server::audit::Actor::user(&usr),
+                ),
+            )
+            .await;
         }
     }
     _user.logout();

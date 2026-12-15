@@ -229,6 +229,7 @@ pub fn build_spec(
             { "name": "settings", "description": "Deployment settings. Admin only." },
             { "name": "features", "description": "What this deployment may do. Read-only over HTTP; edited on disk." },
             { "name": "secrets", "description": "Encrypted secret store. Every active account keeps its own secrets; administrators see them all." },
+            { "name": "audit", "description": "Audit log: who did what, when, from where. Administrators only." },
             { "name": "system", "description": "Operational endpoints. Admin only." },
             { "name": "meta", "description": "This document." },
             { "name": "plugin", "description": "Plugin routes requiring a session." },
@@ -950,6 +951,124 @@ fn core_paths(collections: &[String], admin_only: bool) -> serde_json::Map<Strin
             "properties": { "id": u64_schema() },
         }}},
     });
+
+    // The audit log. Administrators only; nothing writes it but the server.
+    let audit_query: Vec<Value> = [
+        ("actor", "Part of the login or name."),
+        ("action", "Action prefix, e.g. `item.` or `auth.login`."),
+        ("collection", "Target collection."),
+        ("workspace", "Project id."),
+        ("outcome", "`ok`, `denied` or `failed`."),
+        ("from", "From, milliseconds since the epoch."),
+        ("to", "Until (exclusive), milliseconds since the epoch."),
+        ("skip", "Events to skip, newest first."),
+        ("limit", "Page size."),
+    ]
+    .iter()
+    .map(|(n, d)| {
+        json!({ "name": n, "in": "query", "required": false,
+                          "description": d, "schema": { "type": "string" } })
+    })
+    .collect();
+    paths.insert(
+        "/audit/list".to_string(),
+        json!({ "get": {
+            "tags": ["audit"],
+            "summary": "Audit events, newest first",
+            "description": "Who did what, when, from where, and whether it was allowed. \
+                            Edits are recorded by the names of the fields they changed, never \
+                            their values.",
+            "parameters": audit_query.clone(),
+            "responses": {
+                "200": json_response("`{declared, total, events}`.", json!({ "type": "object" })),
+                "403": empty_response("Not an admin."),
+            },
+        }}),
+    );
+    let mut export_params = audit_query.clone();
+    export_params.push(json!({ "name": "format", "in": "query", "required": false,
+        "description": "`csv` or `json` (default).", "schema": { "type": "string" } }));
+    paths.insert(
+        "/audit/export".to_string(),
+        json!({ "get": {
+            "tags": ["audit"],
+            "summary": "Download audit events as CSV or JSON",
+            "description": "The download is itself recorded.",
+            "parameters": export_params,
+            "responses": {
+                "200": { "description": "The events." },
+                "403": empty_response("Not an admin."),
+            },
+        }}),
+    );
+    paths.insert(
+        "/audit/verify".to_string(),
+        json!({ "post": {
+            "tags": ["audit"],
+            "summary": "Check the audit log's hash chain",
+            "description": "Every event carries the hash of the one before it. Answers \
+                            `{ok, checked, broken_at, reason}`; `broken_at` is the first event \
+                            that does not follow from its predecessor.",
+            "responses": {
+                "200": json_response("The verdict.", json!({ "type": "object" })),
+                "403": empty_response("Not an admin."),
+            },
+        }}),
+    );
+    paths.insert(
+        "/audit/status".to_string(),
+        json!({ "get": {
+            "tags": ["audit"],
+            "summary": "Audit log size, retention and SIEM delivery state",
+            "responses": {
+                "200": json_response("The state.", json!({ "type": "object" })),
+                "403": empty_response("Not an admin."),
+            },
+        }}),
+    );
+    paths.insert(
+        "/audit/settings".to_string(),
+        json!({ "post": {
+            "tags": ["audit"],
+            "summary": "Set the audit log's retention and SIEM",
+            "description":
+                "Only the fields sent change. `audit_siem_secret` is the header value; it goes \
+                 to the credential store, and an empty one keeps the stored value. A new SIEM \
+                 address receives events from the moment it is saved. `/setting/edit` never \
+                 changes these keys.",
+            "requestBody": {
+                "required": true,
+                "content": { "multipart/form-data": { "schema": {
+                    "type": "object",
+                    "required": ["item"],
+                    "properties": {
+                        "item": {
+                            "type": "string",
+                            "description": "Item JSON: `u64s.audit_retention_days` (0 keeps \
+                                            everything), `strs.audit_siem_url`, \
+                                            `strs.audit_siem_format` (`json` or `splunk_hec`), \
+                                            `strs.audit_siem_header`, `strs.audit_siem_secret`.",
+                        },
+                    },
+                }}},
+            },
+            "responses": {
+                "200": json_response("`{succeeded, error}`.", schema_ref("ProcessResult")),
+                "403": empty_response("Not an admin."),
+            },
+        }}),
+    );
+    paths.insert(
+        "/audit/siem_test".to_string(),
+        json!({ "post": {
+            "tags": ["audit"],
+            "summary": "Send one test event to the SIEM now",
+            "responses": {
+                "200": json_response("`{succeeded, error}`.", schema_ref("ProcessResult")),
+                "403": empty_response("Not an admin."),
+            },
+        }}),
+    );
 
     paths.insert(
         "/secret/list".to_string(),

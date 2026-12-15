@@ -551,6 +551,9 @@ where
 
     info!("Flow: Starting server");
 
+    // The audit log's SIEM delivery and retention.
+    actix_rt::spawn(crate::server::audit::run(data.clone()));
+
     // periodic tasks
     thread::spawn(move || {
         let expression = "*   *   *     *       *  *  *";
@@ -596,6 +599,9 @@ where
             // handler: everything outside it has already decided the request
             // carries no session, and this is what may then decide it carries
             // a credential instead.
+            // Innermost of all: it reads the response the handler gave, and
+            // the identity every guard outside it has settled.
+            .wrap(from_fn(crate::server::audit::record_denials))
             .wrap(from_fn(accept_api_token))
             .wrap(from_fn(enforce_session_generation))
             .wrap(from_fn(reject_ambiguous_framing))
@@ -677,6 +683,31 @@ where
             .route("/secret/get", web::post().to(secret_get))
             // Managing tokens takes a session, never a token: see `NEVER` in
             // server::api_token.
+            // The audit log. Administrators only; see server::audit.
+            .route(
+                "/audit/list",
+                web::get().to(crate::server::audit::audit_list),
+            )
+            .route(
+                "/audit/export",
+                web::get().to(crate::server::audit::audit_export),
+            )
+            .route(
+                "/audit/verify",
+                web::post().to(crate::server::audit::audit_verify),
+            )
+            .route(
+                "/audit/status",
+                web::get().to(crate::server::audit::audit_status),
+            )
+            .route(
+                "/audit/siem_test",
+                web::post().to(crate::server::audit::audit_siem_test),
+            )
+            .route(
+                "/audit/settings",
+                web::post().to(crate::server::audit::audit_settings),
+            )
             .route("/api_token/issue", web::post().to(api_token_issue))
             .route("/api_token/list", web::get().to(api_token_list))
             .route("/api_token/revoke", web::post().to(api_token_revoke))
