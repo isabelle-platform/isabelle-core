@@ -1176,7 +1176,9 @@ pub async fn record_denials(
     let method = req.method().to_string();
     let path = req.path().to_string();
     let data = req.app_data::<web::Data<State>>().cloned();
-    let http = req.request().clone();
+    // No clone of the request may live across `next.call`: the router
+    // takes the request mutably, and a second handle makes every request
+    // panic. The response carries the request back.
     let res = next.call(req).await?.map_into_boxed_body();
     let Some(data) = data else {
         return Ok(res);
@@ -1201,7 +1203,7 @@ pub async fn record_denials(
         };
         record_req(
             srv,
-            &http,
+            &http_req,
             Event::new(action, Actor::of(&usr))
                 .outcome(outcome)
                 .target(collection, if id == 0 { u64::MAX } else { id }, "")
@@ -1219,7 +1221,7 @@ pub async fn record_denials(
             if usr.is_some() {
                 record_req(
                     srv,
-                    &http,
+                    res.request(),
                     Event::new("access.denied", Actor::of(&usr))
                         .outcome(Outcome::Denied)
                         .detail("method", json!(method))
