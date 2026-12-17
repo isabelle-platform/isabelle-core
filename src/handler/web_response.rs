@@ -87,6 +87,12 @@ pub async fn conv_response(resp: WebResponse) -> HttpResponse {
                 "html" | "htm" => "text/html; charset=utf-8",
                 "txt" => "text/plain; charset=utf-8",
                 "json" => "application/json",
+                "xml" => "application/xml; charset=utf-8",
+                "atom" => "application/atom+xml; charset=utf-8",
+                "csv" => "text/csv; charset=utf-8",
+                // Armoured OpenPGP keys and signatures, and the checksum
+                // files published beside documents: text, read as such.
+                "asc" | "sha256" | "sha512" => "text/plain; charset=utf-8",
                 _ => "application/octet-stream",
             };
             return HttpResponse::Ok().content_type(content_type).body(data);
