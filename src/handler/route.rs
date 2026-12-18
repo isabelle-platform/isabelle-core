@@ -53,7 +53,7 @@ pub async fn url_route(
 
     trace!("Custom URL: {}", req.path());
 
-    if let Some(handler) = cache.url_routes.get(req.path()) {
+    if let Some(handler) = cache.url_routes.get("GET", req.path()) {
         trace!("Call custom route {}", handler);
         return call_url_route(srv, user, handler, req.query_string()).await;
     }
@@ -74,7 +74,7 @@ pub async fn url_post_route(
 
     trace!("Custom post URL: {}", req.path());
 
-    if let Some(handler) = cache.url_routes.get(req.path()) {
+    if let Some(handler) = cache.url_routes.get("POST", req.path()) {
         trace!("Call custom route {}", handler);
         return call_url_post_route(srv, user, handler, req.query_string(), payload).await;
     }
@@ -94,7 +94,7 @@ pub async fn url_unprotected_route(
 
     trace!("Custom unprotected URL: {}", req.path());
 
-    if let Some(handler) = cache.unprotected_url_routes.get(req.path()) {
+    if let Some(handler) = cache.unprotected_url_routes.get("GET", req.path()) {
         trace!("Call custom route {}", handler);
         return call_url_unprotected_route(srv, user, handler, req.query_string()).await;
     }
@@ -115,7 +115,7 @@ pub async fn url_unprotected_post_route(
 
     trace!("Custom unprotected post URL: {}", req.path());
 
-    if let Some(handler) = cache.unprotected_url_routes.get(req.path()) {
+    if let Some(handler) = cache.unprotected_url_routes.get("POST", req.path()) {
         trace!("Call custom route {}", handler);
         return call_url_unprotected_post_route(srv, user, handler, req.query_string(), payload)
             .await;
@@ -205,7 +205,7 @@ pub async fn url_generic_rest_route(
     let srv: &crate::state::data::Data = &data.server;
     let cache = srv.route_cache.lock().clone();
 
-    if let Some(handler) = cache.rest_routes.get(req.path()) {
+    if let Some(handler) = cache.rest_routes.get(method, req.path()) {
         trace!("Call custom route {}", handler);
         let resp = call_url_rest_route(
             srv,

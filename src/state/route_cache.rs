@@ -29,19 +29,49 @@
 use isabelle_dm::data_model::item::Item;
 use std::collections::HashMap;
 
+/// A plugin's routes: path and method → handler name.
+///
+/// Keyed by both. A path a plugin serves by GET and by POST names a handler
+/// for each; keyed by path alone, as it once was, one handler answered both
+/// methods, and which one depended on the order the table was read in.
+#[derive(Debug, Default, Clone)]
+pub struct RouteMap(HashMap<(String, String), String>);
+
+impl RouteMap {
+    /// The handler of `method` (any case) on `path`.
+    pub fn get(&self, method: &str, path: &str) -> Option<&String> {
+        self.0.get(&(path.to_string(), method.to_ascii_lowercase()))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn insert(&mut self, path: &str, method: &str, handler: &str) {
+        self.0.insert(
+            (path.to_string(), method.to_ascii_lowercase()),
+            handler.to_string(),
+        );
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RouteCache {
-    /// Authenticated custom routes: `req.path()` → handler name.
+    /// Authenticated custom routes.
     /// Source: `internals.strstrs["extra_route"]` (`"path:method:handler"`).
-    pub url_routes: HashMap<String, String>,
+    pub url_routes: RouteMap,
 
     /// Public custom routes: same shape as `url_routes`.
     /// Source: `internals.strstrs["extra_unprotected_route"]`.
-    pub unprotected_url_routes: HashMap<String, String>,
+    pub unprotected_url_routes: RouteMap,
 
     /// REST custom routes.
     /// Source: `internals.strstrs["extra_rest_route"]`.
-    pub rest_routes: HashMap<String, String>,
+    pub rest_routes: RouteMap,
 
     /// Pre-edit hooks bound to a specific collection: collection → handlers.
     /// Source: `internals.strstrs["item_pre_edit_hook"]` (`"collection:handler"`).
@@ -91,12 +121,13 @@ impl RouteCache {
         let mut c = Self::default();
         let empty = HashMap::new();
 
-        let parse_path_route = |spec: &str, into: &mut HashMap<String, String>| {
+        let parse_path_route = |spec: &str, into: &mut RouteMap| {
             let parts: Vec<&str> = spec.split(':').collect();
-            // Format: "path:method:handler" — accept >=3 segments; ignore method
-            // (actix already routes by verb), record path→handler.
+            // Format: "path:method:handler" — accept >=3 segments. The method
+            // is part of the key: actix picks the verb's route, and the route
+            // has to find the verb's handler, not the path's last one read.
             if parts.len() >= 3 && !parts[0].is_empty() && !parts[2].is_empty() {
-                into.insert(parts[0].to_string(), parts[2].to_string());
+                into.insert(parts[0], parts[1], parts[2]);
             }
         };
 
@@ -230,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn extra_route_parses_path_to_handler_ignoring_method() {
+    fn extra_route_parses_path_and_method_to_handler() {
         let it = item_with(
             "extra_route",
             &[
@@ -240,11 +271,11 @@ mod tests {
         );
         let c = RouteCache::from_internals(&it);
         assert_eq!(
-            c.url_routes.get("/system/stat").map(String::as_str),
+            c.url_routes.get("GET", "/system/stat").map(String::as_str),
             Some("plugin_stat")
         );
         assert_eq!(
-            c.url_routes.get("/system/log").map(String::as_str),
+            c.url_routes.get("POST", "/system/log").map(String::as_str),
             Some("plugin_log")
         );
         assert!(c.unprotected_url_routes.is_empty());
@@ -261,12 +292,12 @@ mod tests {
         assert!(c.url_routes.is_empty());
         assert_eq!(
             c.unprotected_url_routes
-                .get("/public/x")
+                .get("GET", "/public/x")
                 .map(String::as_str),
             Some("pub_x")
         );
         assert_eq!(
-            c.rest_routes.get("/api/y").map(String::as_str),
+            c.rest_routes.get("POST", "/api/y").map(String::as_str),
             Some("rest_y")
         );
     }
@@ -330,11 +361,11 @@ mod tests {
             (
                 "extra_route",
                 &[
-                    ("1", "nopath"),                // only 1 segment
-                    ("2", "/p:get"),                // 2 segments
-                    ("3", ":get:handler"),          // empty path
-                    ("4", "/p:get:"),               // empty handler
-                    ("5", "/ok:method:handler_ok"), // good one
+                    ("1", "nopath"),             // only 1 segment
+                    ("2", "/p:get"),             // 2 segments
+                    ("3", ":get:handler"),       // empty path
+                    ("4", "/p:get:"),            // empty handler
+                    ("5", "/ok:get:handler_ok"), // good one
                 ],
             ),
             (
@@ -353,7 +384,7 @@ mod tests {
         // Only the "good" extra_route survives.
         assert_eq!(c.url_routes.len(), 1);
         assert_eq!(
-            c.url_routes.get("/ok").map(String::as_str),
+            c.url_routes.get("GET", "/ok").map(String::as_str),
             Some("handler_ok")
         );
 
@@ -375,10 +406,38 @@ mod tests {
         let c = RouteCache::from_internals(&it);
         // HashMap iter order isn't guaranteed; the final value is one of the two
         // — we don't pin which. Just assert that the path is present.
-        assert!(c.url_routes.contains_key("/dup"));
-        let v = c.url_routes.get("/dup").unwrap();
+        let v = c.url_routes.get("GET", "/dup").unwrap();
         assert!(v == "first" || v == "second");
         assert_eq!(c.url_routes.len(), 1);
+    }
+
+    /// A path served by GET and POST answers each method with its own
+    /// handler, whatever order the table is read in.
+    #[test]
+    fn one_path_keeps_a_handler_per_method() {
+        for _ in 0..16 {
+            let it = item_with(
+                "extra_rest_route",
+                &[
+                    ("1", "/workspace/gate:get:gate_get"),
+                    ("2", "/workspace/gate:post:gate_save"),
+                ],
+            );
+            let c = RouteCache::from_internals(&it);
+            assert_eq!(
+                c.rest_routes
+                    .get("GET", "/workspace/gate")
+                    .map(String::as_str),
+                Some("gate_get")
+            );
+            assert_eq!(
+                c.rest_routes
+                    .get("POST", "/workspace/gate")
+                    .map(String::as_str),
+                Some("gate_save")
+            );
+            assert_eq!(c.rest_routes.len(), 2);
+        }
     }
 
     #[test]
@@ -389,7 +448,10 @@ mod tests {
         // decide to support multi-colon handlers consciously.
         let it = item_with("extra_route", &[("1", "/p:get:handler:with:colons")]);
         let c = RouteCache::from_internals(&it);
-        assert_eq!(c.url_routes.get("/p").map(String::as_str), Some("handler"));
+        assert_eq!(
+            c.url_routes.get("GET", "/p").map(String::as_str),
+            Some("handler")
+        );
     }
 
     #[test]
