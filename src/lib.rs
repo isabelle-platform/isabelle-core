@@ -271,9 +271,9 @@ where
     install_tls_provider();
 
     // Routes: they must be collected here in order to be set up in Actix
-    let mut new_routes: HashMap<String, String> = HashMap::new();
-    let mut new_unprotected_routes: HashMap<String, String> = HashMap::new();
-    let mut new_rest_routes: HashMap<String, String> = HashMap::new();
+    let mut new_routes = RouteTable::new();
+    let mut new_unprotected_routes = RouteTable::new();
+    let mut new_rest_routes = RouteTable::new();
 
     // Startup runs in two phases, and the split is what keeps this code free
     // of aliasing tricks.
@@ -471,10 +471,9 @@ where
                 .get_internals()
                 .await
                 .safe_strstr("extra_route", &HashMap::new());
-            for route in routes {
-                let parts: Vec<&str> = route.1.split(":").collect();
-                new_routes.insert(parts[0].to_string(), parts[1].to_string());
-                info!("Adding route: {} : {}", parts[0], parts[1]);
+            for (path, method) in route_table(&routes) {
+                info!("Adding route: {} : {}", path, method);
+                new_routes.insert((path, method));
             }
         }
         {
@@ -483,10 +482,9 @@ where
                 .get_internals()
                 .await
                 .safe_strstr("extra_unprotected_route", &HashMap::new());
-            for route in routes {
-                let parts: Vec<&str> = route.1.split(":").collect();
-                new_unprotected_routes.insert(parts[0].to_string(), parts[1].to_string());
-                info!("Adding unprotected route: {} : {}", parts[0], parts[1]);
+            for (path, method) in route_table(&routes) {
+                info!("Adding unprotected route: {} : {}", path, method);
+                new_unprotected_routes.insert((path, method));
             }
         }
         {
@@ -495,10 +493,9 @@ where
                 .get_internals()
                 .await
                 .safe_strstr("extra_rest_route", &HashMap::new());
-            for route in routes {
-                let parts: Vec<&str> = route.1.split(":").collect();
-                new_rest_routes.insert(parts[0].to_string(), parts[1].to_string());
-                info!("Adding rest route: {} : {}", parts[0], parts[1]);
+            for (path, method) in route_table(&routes) {
+                info!("Adding rest route: {} : {}", path, method);
+                new_rest_routes.insert((path, method));
             }
         }
     }
@@ -722,25 +719,25 @@ where
         // Set up extra protected routes
         for route in &new_routes {
             if route.1 == "post" {
-                app = app.route(route.0, web::post().to(url_post_route))
+                app = app.route(&route.0, web::post().to(url_post_route))
             } else if route.1 == "get" {
-                app = app.route(route.0, web::get().to(url_route))
+                app = app.route(&route.0, web::get().to(url_route))
             }
         }
         // Set up extra unprotected routes
         for route in &new_unprotected_routes {
             if route.1 == "post" {
-                app = app.route(route.0, web::post().to(url_unprotected_post_route))
+                app = app.route(&route.0, web::post().to(url_unprotected_post_route))
             } else if route.1 == "get" {
-                app = app.route(route.0, web::get().to(url_unprotected_route))
+                app = app.route(&route.0, web::get().to(url_unprotected_route))
             }
         }
         // Set up rest routes
         for route in &new_rest_routes {
             if route.1 == "post" {
-                app = app.route(route.0, web::post().to(url_post_rest_route))
+                app = app.route(&route.0, web::post().to(url_post_rest_route))
             } else if route.1 == "get" {
-                app = app.route(route.0, web::get().to(url_rest_route))
+                app = app.route(&route.0, web::get().to(url_rest_route))
             }
         }
         app
@@ -753,9 +750,50 @@ where
     Ok(())
 }
 
+/// The plugin routes to mount, by path and method.
+type RouteTable = std::collections::BTreeSet<(String, String)>;
+
+/// The routes an `internals.js` table names, each as `path:method` or
+/// `path:method:handler`. Keyed by path *and* method: a path served by both
+/// GET and POST is two routes. Kept by path alone, as it once was, one of
+/// the two replaced the other, and which one depended on the order the table
+/// was read in - so after a restart a page's save, or its read, answered 405.
+fn route_table(routes: &HashMap<String, String>) -> RouteTable {
+    routes
+        .values()
+        .filter_map(|r| {
+            let mut parts = r.split(':');
+            let path = parts.next()?;
+            let method = parts.next()?;
+            Some((path.to_string(), method.to_string()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One path served by GET and POST keeps both, whatever order the table
+    /// is read in.
+    #[test]
+    fn a_path_keeps_each_of_its_methods() {
+        for _ in 0..16 {
+            let mut routes = HashMap::new();
+            routes.insert("1".to_string(), "/workspace/gate:get:gate_get".to_string());
+            routes.insert(
+                "2".to_string(),
+                "/workspace/gate:post:gate_save".to_string(),
+            );
+            routes.insert("3".to_string(), "/badge:get".to_string());
+            routes.insert("4".to_string(), "malformed".to_string());
+            let t = route_table(&routes);
+            assert_eq!(t.len(), 3);
+            assert!(t.contains(&("/workspace/gate".into(), "get".into())));
+            assert!(t.contains(&("/workspace/gate".into(), "post".into())));
+            assert!(t.contains(&("/badge".into(), "get".into())));
+        }
+    }
 
     /// After start every TLS client of the process offers the hybrid
     /// post-quantum group first, and keeps X25519 for servers without it.
