@@ -553,9 +553,9 @@ mod owner_tests {
         let app = app_with!(state(&dir));
         let bob = sign_in!(app, "bob");
         let admin = sign_in!(app, "admin");
-        let (st, _) = post!(app, bob, "/secret/get", json!({ "id": 0 }));
+        let (st, _) = post!(app, bob, "/secret/get", json!({ "id": 1 }));
         assert_eq!(st, actix_web::http::StatusCode::NOT_FOUND);
-        let (st, _) = post!(app, admin, "/secret/get", json!({ "id": 0 }));
+        let (st, _) = post!(app, admin, "/secret/get", json!({ "id": 1 }));
         assert!(st.is_success());
     }
 }

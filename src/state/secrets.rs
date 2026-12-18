@@ -100,6 +100,12 @@ pub struct SecretStore {
     next_id: u64,
 }
 
+/// The id the first secret of a store gets. Not 0: the records that name a
+/// secret - a tracker's token, a node's key - read an unset id as 0, so a
+/// secret numbered 0 could be chosen and never used. A store that already
+/// holds one keeps it; nothing new is numbered 0.
+const FIRST_ID: u64 = 1;
+
 impl SecretStore {
     /// Open or create the secret store. The master key is loaded from
     /// `key_path`; if the file does not exist, a fresh random key is
@@ -118,7 +124,7 @@ impl SecretStore {
                 )
             })?
         } else {
-            (HashMap::new(), 0)
+            (HashMap::new(), FIRST_ID)
         };
 
         let name_index = build_name_index(&entries)?;
@@ -370,7 +376,7 @@ fn decrypt_and_parse(cipher: &Aes256Gcm, blob: &[u8]) -> Result<(HashMap<u64, It
                 max_id = *id;
             }
         }
-        let next_id = std::cmp::max(env.next_id, max_id.saturating_add(1));
+        let next_id = env.next_id.max(max_id.saturating_add(1)).max(FIRST_ID);
         return Ok((entries, next_id));
     }
 
@@ -532,13 +538,13 @@ mod tests {
     // -------- id allocation --------
 
     #[test]
-    fn first_insert_allocates_id_zero() {
+    fn first_insert_allocates_id_one() {
         let dir = tempdir().unwrap();
         let (k, s) = paths(&dir);
         let mut store = SecretStore::open(&k, &s).unwrap();
         let id = store.set(&item_named("a", &[]), false).unwrap();
-        assert_eq!(id, 0);
-        assert_eq!(store.get(0).unwrap().id, 0, "item.id must equal map key");
+        assert_eq!(id, 1, "0 reads as no secret to whoever names one");
+        assert_eq!(store.get(1).unwrap().id, 1, "item.id must equal map key");
     }
 
     #[test]
@@ -549,7 +555,7 @@ mod tests {
         let id_a = store.set(&item_named("a", &[]), false).unwrap();
         let id_b = store.set(&item_named("b", &[]), false).unwrap();
         let id_c = store.set(&item_named("c", &[]), false).unwrap();
-        assert_eq!((id_a, id_b, id_c), (0, 1, 2));
+        assert_eq!((id_a, id_b, id_c), (1, 2, 3));
     }
 
     #[test]
@@ -663,7 +669,7 @@ mod tests {
         }
         let mut store = SecretStore::open(&k, &s).unwrap();
         let id_c = store.set(&item_named("c", &[]), false).unwrap();
-        assert_eq!(id_c, 2, "next id after reopen must continue counter");
+        assert_eq!(id_c, 3, "next id after reopen must continue counter");
     }
 
     #[test]
@@ -775,7 +781,7 @@ mod tests {
         let blob1 = fs::read(&s).unwrap();
         // re-write same content
         let mut update = item_named("a", &[("v", "1")]);
-        update.id = 0;
+        update.id = 1;
         store.set(&update, false).unwrap();
         let blob2 = fs::read(&s).unwrap();
         assert_ne!(blob1, blob2);
@@ -881,7 +887,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(ids, (0u64..200u64).collect::<Vec<_>>());
+        assert_eq!(ids, (1u64..201u64).collect::<Vec<_>>());
         let store = SecretStore::open(&k, &s).unwrap();
         assert_eq!(store.list().len(), 200);
         for (i, id) in ids.iter().enumerate() {
