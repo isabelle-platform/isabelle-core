@@ -133,14 +133,23 @@ fn parent_dir(path: &Path) -> std::path::PathBuf {
     }
 }
 
-/// `foo.js` → `foo.js.tmp`.
+/// `foo.js` → `foo.js.<pid>.<n>.tmp`, a name no other write shares.
 ///
 /// Appending rather than replacing the extension matters: `with_extension`
-/// would map both `data.js` and `data.json` onto the same `data.tmp`, so two
-/// writers in one directory would corrupt each other's staging file.
+/// would map both `data.js` and `data.json` onto the same `data.tmp`. And
+/// the name is the write's own: with one `foo.js.tmp` for every writer, two
+/// writes of the same file at once - a settings save while a plugin stores
+/// its own key - truncated each other's staging file, and the second rename
+/// found it gone and failed the save.
 fn tmp_sibling(path: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
+    name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     path.with_file_name(name)
 }
 
@@ -170,6 +179,32 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &str) -> io::Result<T> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// Writes of one file at once each land whole, and none fails: they
+    /// stage apart and the last rename wins.
+    #[test]
+    fn concurrent_writes_of_one_file_all_succeed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.js");
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        atomic_write(&path, format!("{{\"w\":{i}}}").as_bytes(), DEFAULT_MODE)
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("{\"w\":") && text.ends_with('}'), "{text}");
+        let left: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "staging files left behind");
+    }
 
     #[test]
     fn a_replaced_file_holds_the_new_contents() {
