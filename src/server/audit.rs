@@ -1333,7 +1333,7 @@ pub async fn audit_settings(
     user: Option<actix_identity::Identity>,
     data: web::Data<State>,
     req: HttpRequest,
-    mut payload: actix_multipart::Multipart,
+    mut payload: crate::util::multipart::FormBody,
 ) -> HttpResponse {
     use crate::util::multipart::{read_fields, Limits};
     let srv = &data.server;

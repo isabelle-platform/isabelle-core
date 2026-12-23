@@ -27,9 +27,8 @@ use crate::server::list_filter::{field_is_allowed, redact_credentials, validate_
 use crate::server::user_control::*;
 use crate::state::state::*;
 use crate::state::store::Store;
-use crate::util::multipart::{read_fields, Limits};
+use crate::util::multipart::{item_field, read_fields, FormBody, Limits};
 use actix_identity::Identity;
-use actix_multipart::Multipart;
 use actix_session::SessionExt;
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use isabelle_dm::data_model::data_object_action::DataObjectAction;
@@ -48,7 +47,7 @@ pub async fn itm_edit(
     user: Identity,
     data: web::Data<State>,
     req: HttpRequest,
-    mut payload: Multipart,
+    mut payload: FormBody,
 ) -> HttpResponse {
     let srv: &crate::state::data::Data = &data.server;
     let usr = get_user(srv, principal(&user)).await;
@@ -86,13 +85,13 @@ pub async fn itm_edit(
             return HttpResponse::build(e.status()).into();
         }
     };
-    if let Some(field_data) = fields.get("item") {
-        let strv = std::str::from_utf8(field_data).unwrap_or("{}");
-        let new_itm: Item = serde_json::from_str(strv).unwrap_or_else(|e| {
-            log::error!("Failed to parse item JSON: {:?}", e);
-            Item::new()
-        });
-        itm.merge(&new_itm);
+    match item_field(&fields) {
+        Ok(Some(new_itm)) => itm.merge(&new_itm),
+        Ok(None) => {}
+        Err(e) => {
+            error!("Refusing the item body: {}", e);
+            return HttpResponse::build(e.status()).into();
+        }
     }
 
     // `itm_auth_hook` is a flat handler list with no ":"-split, so it's still

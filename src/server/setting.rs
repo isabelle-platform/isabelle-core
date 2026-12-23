@@ -25,9 +25,8 @@ use crate::notif::gcal::*;
 use crate::server::user_control::*;
 use crate::state::state::*;
 use crate::state::store::Store;
-use crate::util::multipart::{read_fields, Limits};
+use crate::util::multipart::{item_field, read_fields, FormBody, Limits};
 use actix_identity::Identity;
-use actix_multipart::Multipart;
 use actix_web::{web, HttpRequest, HttpResponse};
 use isabelle_dm::data_model::item::Item;
 use isabelle_dm::data_model::process_result::ProcessResult;
@@ -41,7 +40,7 @@ pub async fn setting_edit(
     user: Identity,
     data: web::Data<State>,
     req: HttpRequest,
-    mut payload: Multipart,
+    mut payload: FormBody,
 ) -> HttpResponse {
     let srv: &crate::state::data::Data = &data.server;
     let usr = get_user(srv, principal(&user)).await;
@@ -68,13 +67,19 @@ pub async fn setting_edit(
             return HttpResponse::build(e.status()).into();
         }
     };
-    if let Some(field_data) = fields.get("item") {
-        let strv = std::str::from_utf8(field_data).unwrap_or("{}");
-        let new_itm: Item = serde_json::from_str(strv).unwrap_or_else(|e| {
-            log::error!("Failed to parse settings item JSON: {:?}", e);
-            Item::new()
-        });
-        itm.merge(&new_itm);
+    match item_field(&fields) {
+        Ok(Some(new_itm)) => itm.merge(&new_itm),
+        // This write replaces the settings whole, so one that says nothing
+        // would erase them.
+        Ok(None) if crate::server::audit::settings_keys(&itm).is_empty() => {
+            error!("Refusing a settings edit that carries no settings");
+            return HttpResponse::BadRequest().into();
+        }
+        Ok(None) => {}
+        Err(e) => {
+            error!("Refusing the settings body: {}", e);
+            return HttpResponse::build(e.status()).into();
+        }
     }
 
     // What the edit touched, by key, before the secrets are taken out. The

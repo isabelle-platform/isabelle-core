@@ -23,10 +23,9 @@
  */
 use crate::handler::route_call::*;
 use crate::handler::web_response::conv_response;
-use crate::util::multipart::{with_deadline, Limits, ReadError};
+use crate::util::multipart::{with_deadline, FormBody, Limits, ReadError};
 use crate::State;
 use actix_identity::Identity;
-use actix_multipart::Multipart;
 use actix_web::web;
 use actix_web::HttpMessage;
 use actix_web::{HttpRequest, HttpResponse};
@@ -67,7 +66,7 @@ pub async fn url_post_route(
     user: Identity,
     data: actix_web::web::Data<State>,
     req: HttpRequest,
-    payload: Multipart,
+    payload: FormBody,
 ) -> HttpResponse {
     let srv: &crate::state::data::Data = &data.server;
     let cache = srv.route_cache.lock().clone();
@@ -108,7 +107,7 @@ pub async fn url_unprotected_post_route(
     user: Option<Identity>,
     data: actix_web::web::Data<State>,
     req: HttpRequest,
-    payload: Multipart,
+    payload: FormBody,
 ) -> HttpResponse {
     let srv: &crate::state::data::Data = &data.server;
     let cache = srv.route_cache.lock().clone();

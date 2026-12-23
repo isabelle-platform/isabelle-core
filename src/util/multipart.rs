@@ -51,12 +51,140 @@
 //!
 //! [`read_fields`] applies both bounds while it reads, and reports which one
 //! it hit so the caller can answer 400 or 413 rather than hang.
+//!
+//! Counting field data alone is not enough. A preamble, a part header that
+//! never ends and any number of empty parts carry no field data at all, and
+//! the parser buffers the first two in memory while it looks for their end.
+//! [`FormBody`] therefore watches the bytes under the parser too.
 
-use actix_multipart::Multipart;
+use actix_multipart::{Field, Multipart, MultipartError};
+use actix_web::error::PayloadError;
+use actix_web::http::header::HeaderMap;
 use actix_web::rt::time::timeout;
-use futures_util::TryStreamExt;
+use actix_web::web::Bytes;
+use futures_util::{Stream, StreamExt, TryStreamExt};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
+
+/// How many bytes of a body may be something other than field data:
+/// boundaries, part headers, and what the parser has read ahead.
+///
+/// Room for thousands of ordinary parts, and small enough that the memory a
+/// body can hold without delivering anything does not matter.
+const MAX_FRAMING_BYTES: usize = 1024 * 1024;
+
+/// How far the parser may read ahead before it is made to stop and look.
+const READ_AHEAD_BYTES: usize = 128 * 1024;
+
+/// The most an endpoint anybody can call before signing in will buffer.
+///
+/// Those bodies are a name, a password and a captcha answer. The configured
+/// maximum is sized for uploads, and letting an anonymous caller have that
+/// much memory per request is letting them have the server.
+pub const ANONYMOUS_FORM_BYTES: usize = 64 * 1024;
+
+/// A multipart request body whose framing is bounded as well as its fields.
+///
+/// Used in place of `actix_multipart::Multipart` by every handler. Like that
+/// extractor it never fails: a request with no multipart body at all reports
+/// so when it is first read.
+pub struct FormBody {
+    parts: Multipart,
+    /// Bytes of field data handed to the reader so far.
+    delivered: Rc<Cell<usize>>,
+}
+
+impl FormBody {
+    pub fn new<S>(headers: &HeaderMap, stream: S) -> Self
+    where
+        S: Stream<Item = Result<Bytes, PayloadError>> + 'static,
+    {
+        let delivered = Rc::new(Cell::new(0usize));
+        let seen = delivered.clone();
+        let mut stream = Box::pin(stream);
+        let mut raw: usize = 0;
+        let mut paused = false;
+        let bounded = futures_util::stream::poll_fn(move |cx| {
+            let ahead = raw.saturating_sub(seen.get());
+            // The parser takes everything the stream has before it looks at
+            // any of it. Pausing gives it the chance to turn what it holds
+            // into fields before it is judged for not having done so.
+            if ahead > READ_AHEAD_BYTES && !paused {
+                paused = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            paused = false;
+            // Judged before the next chunk is counted, so that a large chunk
+            // on its own is not mistaken for framing.
+            if ahead > MAX_FRAMING_BYTES {
+                return Poll::Ready(Some(Err(PayloadError::Overflow)));
+            }
+            let next = stream.as_mut().poll_next(cx);
+            if let Poll::Ready(Some(Ok(chunk))) = &next {
+                raw = raw.saturating_add(chunk.len());
+            }
+            next
+        });
+        Self {
+            parts: Multipart::new(headers, bounded),
+            delivered,
+        }
+    }
+
+    /// The next part, or `None` at the end of the body.
+    pub async fn next_part(&mut self) -> Result<Option<Field>, MultipartError> {
+        self.parts.try_next().await
+    }
+
+    /// The next piece of a part's data, counted against `max_bytes` summed
+    /// over the whole body.
+    pub async fn next_chunk(
+        &self,
+        field: &mut Field,
+        max_bytes: usize,
+    ) -> Result<Option<Bytes>, ReadError> {
+        match field.try_next().await {
+            Ok(Some(chunk)) => {
+                // Counted before the caller copies it, so an oversized body
+                // is refused rather than buffered first and refused after.
+                let total = self.delivered.get().saturating_add(chunk.len());
+                self.delivered.set(total);
+                if total > max_bytes {
+                    return Err(ReadError::TooLarge(total));
+                }
+                Ok(Some(chunk))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(self.error(e)),
+        }
+    }
+
+    /// What a parser error means to the client.
+    pub fn error(&self, e: MultipartError) -> ReadError {
+        match e {
+            MultipartError::Payload(PayloadError::Overflow) => {
+                ReadError::TooLarge(self.delivered.get().saturating_add(MAX_FRAMING_BYTES))
+            }
+            e => ReadError::Malformed(e.to_string()),
+        }
+    }
+}
+
+impl actix_web::FromRequest for FormBody {
+    type Error = actix_web::Error;
+    type Future = std::future::Ready<Result<Self, Self::Error>>;
+
+    fn from_request(
+        req: &actix_web::HttpRequest,
+        payload: &mut actix_web::dev::Payload,
+    ) -> Self::Future {
+        std::future::ready(Ok(FormBody::new(req.headers(), payload.take())))
+    }
+}
 
 /// Why a multipart body could not be read in full.
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +201,10 @@ pub enum ReadError {
     /// upload would eat into the headroom the host keeps for itself, so the
     /// file fields are refused. Not the client's fault — a server condition.
     NoSpace,
+    /// An upload could not be written to disk. The server's fault, and it has
+    /// to be an error: going on with a file that is missing or cut short
+    /// would pass it off as what the client sent.
+    Storage(String),
 }
 
 impl std::fmt::Display for ReadError {
@@ -85,18 +217,20 @@ impl std::fmt::Display for ReadError {
                 f,
                 "insufficient free disk space: the server is preserving its reserved headroom"
             ),
+            ReadError::Storage(e) => write!(f, "could not store an upload: {}", e),
         }
     }
 }
 
 impl ReadError {
     /// The status a client should be told. A body too large is 413 — a
-    /// distinct outcome the caller can act on — and everything else is the
-    /// client's own framing, so 400. What none of them is, is silence.
+    /// distinct outcome the caller can act on — trouble with our own disk is
+    /// a 5xx, and everything else is the client's own framing, so 400. What none of them is, is silence.
     pub fn status(&self) -> actix_web::http::StatusCode {
         match self {
             ReadError::TooLarge(_) => actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
             ReadError::NoSpace => actix_web::http::StatusCode::INSUFFICIENT_STORAGE,
+            ReadError::Storage(_) => actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
             _ => actix_web::http::StatusCode::BAD_REQUEST,
         }
     }
@@ -127,6 +261,32 @@ impl Limits {
             disk_low: srv.disk_low.load(Ordering::Relaxed),
         }
     }
+
+    /// The bounds for a form anybody can post before signing in.
+    pub fn anonymous(srv: &crate::state::data::Data) -> Self {
+        let configured = Self::from_data(srv);
+        Self {
+            max_bytes: configured.max_bytes.min(ANONYMOUS_FORM_BYTES),
+            ..configured
+        }
+    }
+}
+
+/// The `item` field of a form, parsed; `None` when the form has none, which
+/// is how a write that says everything in its query string arrives.
+///
+/// An item that cannot be read is an error rather than an empty item. The
+/// handlers that use this write what they are given, and writing an empty
+/// item over a record, or over the settings, erases it.
+pub fn item_field(
+    fields: &HashMap<String, Vec<u8>>,
+) -> Result<Option<isabelle_dm::data_model::item::Item>, ReadError> {
+    let Some(raw) = fields.get("item") else {
+        return Ok(None);
+    };
+    serde_json::from_slice(raw)
+        .map(Some)
+        .map_err(|e| ReadError::Malformed(format!("the item field is not an item: {}", e)))
 }
 
 /// Read a whole multipart body into `field name -> bytes`, under `limits`.
@@ -136,7 +296,7 @@ impl Limits {
 /// no handler wants half a body, and acting on one is how a truncated upload
 /// becomes a silently truncated record.
 pub async fn read_fields(
-    payload: &mut Multipart,
+    payload: &mut FormBody,
     limits: Limits,
 ) -> Result<HashMap<String, Vec<u8>>, ReadError> {
     with_deadline(limits, read_all(payload, limits.max_bytes)).await
@@ -180,8 +340,6 @@ pub async fn read_body(
     payload: &mut actix_web::web::Payload,
     limits: Limits,
 ) -> Result<actix_web::web::BytesMut, ReadError> {
-    use futures_util::StreamExt;
-
     with_deadline(limits, async {
         let mut body = actix_web::web::BytesMut::new();
         while let Some(chunk) = payload.next().await {
@@ -208,35 +366,22 @@ pub fn field_str(fields: &HashMap<String, Vec<u8>>, name: &str) -> String {
 }
 
 async fn read_all(
-    payload: &mut Multipart,
+    payload: &mut FormBody,
     max_bytes: usize,
 ) -> Result<HashMap<String, Vec<u8>>, ReadError> {
     let mut fields: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut total: usize = 0;
 
     loop {
-        let mut field = match payload.try_next().await {
+        let mut field = match payload.next_part().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
-            Err(e) => return Err(ReadError::Malformed(e.to_string())),
+            Err(e) => return Err(payload.error(e)),
         };
         let name = field.name().to_string();
         let mut data: Vec<u8> = Vec::new();
 
-        loop {
-            match field.try_next().await {
-                Ok(Some(chunk)) => {
-                    // Counted before the copy, so an oversized body is
-                    // refused rather than buffered first and refused after.
-                    total = total.saturating_add(chunk.len());
-                    if total > max_bytes {
-                        return Err(ReadError::TooLarge(total));
-                    }
-                    data.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Err(e) => return Err(ReadError::Malformed(e.to_string())),
-            }
+        while let Some(chunk) = payload.next_chunk(&mut field, max_bytes).await? {
+            data.extend_from_slice(&chunk);
         }
 
         fields.insert(name, data);
@@ -278,7 +423,7 @@ mod tests {
 
         let app = actix_web::test::init_service(App::new().route(
             "/probe",
-            web::post().to(move |mut mp: Multipart| {
+            web::post().to(move |mut mp: FormBody| {
                 let sink = sink.clone();
                 async move {
                     let r = read_fields(&mut mp, limits)
@@ -383,5 +528,77 @@ mod tests {
             .await
             .expect_err("malformed framing was reported as an empty body");
         assert!(err.contains("malformed"), "{}", err);
+    }
+
+    /// Feed a body to the reader in network-sized pieces.
+    async fn read_in_pieces(body: Vec<u8>, limits: Limits) -> (Result<usize, ReadError>, usize) {
+        let taken = Rc::new(Cell::new(0usize));
+        let count = taken.clone();
+        let pieces: Vec<Bytes> = body.chunks(16 * 1024).map(Bytes::copy_from_slice).collect();
+        let stream = futures_util::stream::iter(pieces).map(move |b| {
+            count.set(count.get() + b.len());
+            Ok(b)
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            actix_web::http::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={}", BOUNDARY)
+                .parse()
+                .unwrap(),
+        );
+        let mut form = FormBody::new(&headers, stream);
+        let got = read_fields(&mut form, limits).await.map(|f| f.len());
+        (got, taken.get())
+    }
+
+    /// None of these carries any field data, so a limit on field data alone
+    /// never trips and the parser goes on collecting them in memory.
+    #[actix_web::test]
+    async fn a_body_that_is_all_framing_is_refused() {
+        const SENT: usize = 8 * 1024 * 1024;
+        let endless_header = format!("--{}\r\nX-Filler: {}", BOUNDARY, "x".repeat(SENT));
+        let preamble = "x\r\n".repeat(SENT / 3);
+        let empty_part = format!(
+            "--{}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\r\n",
+            BOUNDARY
+        );
+        let empty_parts = empty_part.repeat(SENT / empty_part.len());
+
+        for (what, body) in [
+            ("an endless part header", endless_header),
+            ("a preamble", preamble),
+            ("empty parts", empty_parts),
+        ] {
+            let (got, taken) = read_in_pieces(body.into_bytes(), generous()).await;
+            assert!(
+                matches!(got, Err(ReadError::TooLarge(_))),
+                "{}: {:?}",
+                what,
+                got
+            );
+            assert!(taken < SENT / 2, "{}: {} bytes were read", what, taken);
+        }
+    }
+
+    /// A real upload is far larger than the allowance for framing.
+    #[actix_web::test]
+    async fn a_large_field_is_not_mistaken_for_framing() {
+        let limits = Limits {
+            max_bytes: 16 * 1024 * 1024,
+            ..generous()
+        };
+        let data = "x".repeat(8 * 1024 * 1024);
+        let (got, _) = read_in_pieces(body(&[("a", &data)], true).into_bytes(), limits).await;
+        assert_eq!(got, Ok(1));
+    }
+
+    #[test]
+    fn an_unreadable_item_is_not_an_empty_one() {
+        let with = |v: &[u8]| HashMap::from([("item".to_string(), v.to_vec())]);
+        assert!(item_field(&with(b"{\"strs\":")).is_err());
+        assert!(item_field(&with(b"\xff\xfe")).is_err());
+        assert!(item_field(&with(b"")).is_err());
+        assert_eq!(item_field(&HashMap::new()), Ok(None));
+        assert_eq!(item_field(&with(b"{\"id\":7}")).unwrap().unwrap().id, 7);
     }
 }

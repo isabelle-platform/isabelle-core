@@ -422,7 +422,7 @@ pub async fn auth_callback_post(
     req: HttpRequest,
     mut payload: web::Payload,
 ) -> HttpResponse {
-    let limits = Limits::from_data(&data.server);
+    let limits = Limits::anonymous(&data.server);
     let body = match read_body(&mut payload, limits).await {
         Ok(b) => b,
         Err(e) => {

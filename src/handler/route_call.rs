@@ -31,11 +31,10 @@
 use crate::handler::route_call_actor::*;
 use crate::handler::web_response::*;
 use crate::server::user_control::*;
-use crate::util::multipart::{with_deadline, Limits, ReadError};
+use crate::util::multipart::{with_deadline, FormBody, Limits, ReadError};
 use actix_identity::Identity;
-use actix_multipart::{Multipart, MultipartError};
+use actix_multipart::MultipartError;
 use actix_web::HttpResponse;
-use futures_util::TryStreamExt;
 use isabelle_dm::data_model::data_object_action::DataObjectAction;
 use isabelle_dm::data_model::item::Item;
 use isabelle_dm::data_model::process_result::ProcessResult;
@@ -129,38 +128,25 @@ pub async fn call_url_route(
 /// Bounded the same way core's own handlers are — see `util::multipart`. This
 /// one matters more than most: without a deadline an unfinished part parks the
 /// request forever, and without a byte cap the uploads land on disk unbounded.
-/// Any file already written is removed before the error is returned, so a
-/// refused request leaves nothing behind.
+/// Whatever was already written is removed when the returned [`Uploads`] is
+/// dropped, and on an error it is dropped here, so a refused request leaves
+/// nothing behind.
 ///
-/// The per-request directory is what keeps concurrent uploads apart. Files
-/// used to be written to `./tmp/{name the client chose}`, so two callers
-/// uploading `photo.jpg` at the same time wrote to one path — the second
-/// overwrote the first's content, and whichever finished first deleted the
-/// file out from under the other during cleanup. The name is still sanitised;
-/// the directory is what makes it unambiguous.
-///
-/// It is created only once a file field actually turns up. Creating it up
-/// front leaked one empty directory per request for every caller that sent no
-/// uploads — which is most of them, and `call_url_unprotected_post_route`
-/// reaches this without authenticating, so the leak was an anonymous client's
-/// to drive until the filesystem ran out of inodes. `handle_file_cleanup`
-/// removes the directory along with the files, and it can only find it
-/// through them.
+/// `multipart-files` in the item is this function's to write and nobody
+/// else's. Plugins open, move and delete the paths they find there, so one
+/// that came from the client would be a client choosing which of the server's
+/// files a plugin works on.
 pub async fn handle_item_files(
-    mut payload: Multipart,
+    mut payload: FormBody,
     limits: Limits,
-) -> Result<(Item, HashMap<String, String>), (ReadError, HashMap<String, String>)> {
+) -> Result<(Item, Uploads), ReadError> {
     let mut post_itm = Item::new();
-    let mut files: HashMap<String, String> = HashMap::new();
-    let mut files_count = 0;
-    let mut total: usize = 0;
-    let req_dir = format!("{}/{}", upload_root(), Uuid::new_v4());
-    let mut dir_ready = false;
+    let mut uploads = Uploads::new();
     let mut seen_any = false;
 
-    let outcome = with_deadline(limits, async {
+    with_deadline(limits, async {
         loop {
-            let mut field = match payload.try_next().await {
+            let mut field = match payload.next_part().await {
                 Ok(Some(f)) => f,
                 Ok(None) => break,
                 Err(e) => {
@@ -169,11 +155,9 @@ pub async fn handle_item_files(
                     // endpoints take everything in the query string and post
                     // nothing, and they should get an empty Item.
                     //
-                    // It has to be caught HERE, not at extraction. `impl
-                    // FromRequest for Multipart` never fails - on a missing
-                    // boundary it stores the error and hands back a Multipart
-                    // that yields it on the first poll - so an Option<Multipart>
-                    // argument is always Some and cannot tell us anything. The
+                    // It has to be caught HERE, not at extraction. The
+                    // extractor never fails - on a missing boundary it stores
+                    // the error and yields it on the first poll - so the
                     // first poll is the only place the difference is visible.
                     //
                     // Only on the FIRST field, and only for the errors that
@@ -200,25 +184,15 @@ pub async fn handle_item_files(
                     {
                         break;
                     }
-                    return Err(ReadError::Malformed(e.to_string()));
+                    return Err(payload.error(e));
                 }
             };
             seen_any = true;
 
             if field.name() == "item" {
                 let mut field_data: Vec<u8> = Vec::new();
-                loop {
-                    match field.try_next().await {
-                        Ok(Some(chunk)) => {
-                            total = total.saturating_add(chunk.len());
-                            if total > limits.max_bytes {
-                                return Err(ReadError::TooLarge(total));
-                            }
-                            field_data.extend_from_slice(&chunk);
-                        }
-                        Ok(None) => break,
-                        Err(e) => return Err(ReadError::Malformed(e.to_string())),
-                    }
+                while let Some(chunk) = payload.next_chunk(&mut field, limits.max_bytes).await? {
+                    field_data.extend_from_slice(&chunk);
                 }
                 let strv = std::str::from_utf8(&field_data).unwrap_or("{}");
                 let new_itm: Item = serde_json::from_str(strv).unwrap_or_else(|e| {
@@ -237,57 +211,108 @@ pub async fn handle_item_files(
                 if limits.disk_low {
                     return Err(ReadError::NoSpace);
                 }
-                // First upload of this request: now the directory is worth
-                // creating.
-                if !dir_ready {
-                    if let Err(e) = fs::create_dir_all(Path::new(&req_dir)) {
-                        error!("Failed to create directory {}: {}", req_dir, e);
-                    }
-                    dir_ready = true;
-                }
 
-                let cd = field.content_disposition();
-                let filename = cd
+                let name = field
+                    .content_disposition()
                     .get_filename()
-                    .map_or_else(|| Uuid::new_v4().to_string(), sanitize_filename::sanitize);
-                let filepath = format!("{req_dir}/{filename}");
-                let f = std::fs::File::create(filepath.clone());
-
-                info!("Created file {}", filepath);
-                files.insert(files_count.to_string(), filepath);
-                files_count = files_count + 1;
-
-                match f {
-                    Ok(mut file) => loop {
-                        match field.try_next().await {
-                            Ok(Some(chunk)) => {
-                                total = total.saturating_add(chunk.len());
-                                if total > limits.max_bytes {
-                                    return Err(ReadError::TooLarge(total));
-                                }
-                                let _ = file.write_all(&chunk);
-                            }
-                            Ok(None) => break,
-                            Err(e) => return Err(ReadError::Malformed(e.to_string())),
-                        }
-                    },
-                    Err(_) => error!("Failed to open file"),
+                    .map(sanitize_filename::sanitize)
+                    .unwrap_or_default();
+                let mut file = uploads
+                    .create(&name)
+                    .map_err(|e| ReadError::Storage(e.to_string()))?;
+                while let Some(chunk) = payload.next_chunk(&mut field, limits.max_bytes).await? {
+                    file.write_all(&chunk)
+                        .map_err(|e| ReadError::Storage(e.to_string()))?;
                 }
             }
         }
         Ok(())
     })
-    .await;
+    .await?;
 
-    if let Err(e) = outcome {
-        return Err((e, files));
+    post_itm.strstrs.remove(UPLOADS_FIELD);
+    if !uploads.files.is_empty() {
+        post_itm.set_strstr(UPLOADS_FIELD, &uploads.files);
     }
 
-    if files_count > 0 {
-        post_itm.set_strstr("multipart-files", &files);
+    Ok((post_itm, uploads))
+}
+
+/// The item field plugins read the paths of the uploaded files from.
+const UPLOADS_FIELD: &str = "multipart-files";
+
+/// The files one request uploaded, and the directory they are in.
+///
+/// The per-request directory is what keeps concurrent uploads apart. Files
+/// used to be written to `./tmp/{name the client chose}`, so two callers
+/// uploading `photo.jpg` at the same time wrote to one path — the second
+/// overwrote the first's content, and whichever finished first deleted the
+/// file out from under the other during cleanup.
+///
+/// It is created only once a file field actually turns up. Creating it up
+/// front leaked one empty directory per request for every caller that sent no
+/// uploads — which is most of them, and `call_url_unprotected_post_route`
+/// reaches this without authenticating, so the leak was an anonymous client's
+/// to drive until the filesystem ran out of inodes.
+///
+/// It is removed on drop, whichever way the request ended: answered, refused,
+/// or abandoned by a client that went away.
+pub struct Uploads {
+    dir: std::path::PathBuf,
+    /// Position in the request, from "0" → path.
+    files: HashMap<String, String>,
+}
+
+impl Uploads {
+    fn new() -> Self {
+        Self {
+            dir: Path::new(&upload_root()).join(Uuid::new_v4().to_string()),
+            files: HashMap::new(),
+        }
     }
 
-    Ok((post_itm, files))
+    /// Create the file for the next upload under a sanitised `name`.
+    ///
+    /// The name is kept because plugins read the extension off it. When it is
+    /// empty - `..` sanitises to nothing - the file gets one of ours, and when
+    /// an earlier upload of this request has it already, the file goes to a
+    /// directory of its own rather than over the other one.
+    fn create(&mut self, name: &str) -> std::io::Result<fs::File> {
+        let index = self.files.len().to_string();
+        let name = if name.is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            name.to_string()
+        };
+        fs::create_dir_all(&self.dir)?;
+
+        let mut path = self.dir.join(&name);
+        let file = match fs::File::create_new(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let own = self.dir.join(Uuid::new_v4().to_string());
+                fs::create_dir(&own)?;
+                path = own.join(&name);
+                fs::File::create_new(&path)?
+            }
+            other => other?,
+        };
+        info!("Created file {}", path.display());
+        self.files
+            .insert(index, path.to_string_lossy().into_owned());
+        Ok(file)
+    }
+}
+
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        // The directory is this request's alone: its name was made up here,
+        // and it exists only if this request created it.
+        match fs::remove_dir_all(&self.dir) {
+            Ok(()) => info!("Removed uploads {}", self.dir.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => error!("Could not remove {}: {}", self.dir.display(), e),
+        }
+    }
 }
 
 /// Directory the per-request upload directories are created under.
@@ -304,35 +329,18 @@ fn upload_root() -> String {
     tests::upload_root()
 }
 
-pub async fn handle_file_cleanup(files: &HashMap<String, String>) {
-    let mut dirs: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
-    for file in files {
-        info!("Removed file {}", file.1);
-        if let Some(parent) = Path::new(file.1).parent() {
-            dirs.insert(parent.to_path_buf());
-        }
-        let _ = std::fs::remove_file(file.1);
-    }
-    // Non-recursive on purpose: this succeeds only once the directory is
-    // empty, so it can never take out anything this request did not put there.
-    for dir in dirs {
-        let _ = std::fs::remove_dir(dir);
-    }
-}
-
 pub async fn call_url_post_route(
     srv: &crate::state::data::Data,
     user: Identity,
     hndl: &str,
     query: &str,
-    payload: Multipart,
+    payload: FormBody,
 ) -> HttpResponse {
     let usr = get_user(srv, principal(&user)).await;
-    let (post_itm, files) = match handle_item_files(payload, Limits::from_data(srv)).await {
+    let (post_itm, uploads) = match handle_item_files(payload, Limits::from_data(srv)).await {
         Ok(v) => v,
-        Err((e, partial)) => {
+        Err(e) => {
             error!("Could not read the request body: {}", e);
-            handle_file_cleanup(&partial).await;
             return HttpResponse::build(e.status()).into();
         }
     };
@@ -344,7 +352,7 @@ pub async fn call_url_post_route(
         wr
     };
 
-    handle_file_cleanup(&files).await;
+    drop(uploads);
     conv_response(response).await
 }
 
@@ -371,18 +379,17 @@ pub async fn call_url_unprotected_post_route(
     user: Option<Identity>,
     hndl: &str,
     query: &str,
-    payload: Multipart,
+    payload: FormBody,
 ) -> HttpResponse {
     let mut usr: Option<Item> = None;
     if let Some(u) = user {
         usr = get_user(srv, principal(&u)).await;
     }
 
-    let (post_itm, files) = match handle_item_files(payload, Limits::from_data(srv)).await {
+    let (post_itm, uploads) = match handle_item_files(payload, Limits::from_data(srv)).await {
         Ok(v) => v,
-        Err((e, partial)) => {
+        Err(e) => {
             error!("Could not read the request body: {}", e);
-            handle_file_cleanup(&partial).await;
             return HttpResponse::build(e.status()).into();
         }
     };
@@ -394,7 +401,7 @@ pub async fn call_url_unprotected_post_route(
         wr
     };
 
-    handle_file_cleanup(&files).await;
+    drop(uploads);
     conv_response(response).await
 }
 
@@ -498,7 +505,7 @@ mod tests {
         out
     }
 
-    type Outcome = Result<(Item, HashMap<String, String>), (ReadError, HashMap<String, String>)>;
+    type Outcome = Result<(Item, Uploads), ReadError>;
 
     /// Drive a real multipart body through the real extractor into
     /// `handle_item_files`, and hand back what it made of it.
@@ -508,7 +515,7 @@ mod tests {
 
         let app = actix_web::test::init_service(App::new().route(
             "/probe",
-            web::post().to(move |mp: Multipart| {
+            web::post().to(move |mp: FormBody| {
                 let into = into.clone();
                 async move {
                     *into.lock() = Some(handle_item_files(mp, limits).await);
@@ -586,7 +593,7 @@ mod tests {
 
         let app = actix_web::test::init_service(App::new().route(
             "/probe",
-            web::post().to(move |mp: Multipart| {
+            web::post().to(move |mp: FormBody| {
                 let into = into.clone();
                 async move {
                     *into.lock() = Some(handle_item_files(mp, limits).await);
@@ -635,7 +642,7 @@ mod tests {
                     .unwrap_or_else(|_| panic!("body-less POST refused, content-type {:?}", ct));
 
                 assert!(itm.strs.is_empty(), "nothing was posted");
-                assert!(files.is_empty());
+                assert!(files.files.is_empty());
                 assert!(
                     entries(&root).is_empty(),
                     "left behind {:?}",
@@ -660,7 +667,7 @@ mod tests {
                 .expect("an empty FormData must not be refused");
 
             assert!(itm.strs.is_empty(), "no fields were posted");
-            assert!(files.is_empty());
+            assert!(files.files.is_empty());
             assert!(
                 entries(&root).is_empty(),
                 "left behind {:?}",
@@ -685,8 +692,9 @@ mod tests {
         with_root(|_base| {
             let err = rt()
                 .block_on(run(body.clone(), generous()))
-                .expect_err("a truncated upload must not be accepted");
-            assert!(matches!(err.0, ReadError::Malformed(_)));
+                .err()
+                .expect("a truncated upload must not be accepted");
+            assert!(matches!(err, ReadError::Malformed(_)));
         });
     }
 
@@ -704,7 +712,7 @@ mod tests {
                 .expect("a well-formed body was rejected");
 
             assert_eq!(itm.id, 7, "the item field was not read");
-            assert!(files.is_empty());
+            assert!(files.files.is_empty());
             assert!(
                 entries(&root).is_empty(),
                 "left behind {:?}",
@@ -725,12 +733,12 @@ mod tests {
                 max_bytes: 8,
                 disk_low: false,
             };
-            let (err, files) = rt()
+            let err = rt()
                 .block_on(run(body(Some(&"x".repeat(64)), &[]), limits))
-                .expect_err("an oversized body was accepted");
+                .err()
+                .expect("an oversized body was accepted");
 
             assert_eq!(err, ReadError::TooLarge(64));
-            assert!(files.is_empty());
             assert!(
                 entries(&root).is_empty(),
                 "left behind {:?}",
@@ -752,13 +760,13 @@ mod tests {
                 ))
                 .expect("an upload was rejected");
 
-            assert_eq!(files.len(), 2);
+            assert_eq!(files.files.len(), 2);
             assert_eq!(entries(&root).len(), 1, "uploads did not get a directory");
-            for path in files.values() {
+            for path in files.files.values() {
                 assert!(Path::new(path).is_file(), "{} was not written", path);
             }
 
-            rt().block_on(handle_file_cleanup(&files));
+            drop(files);
             assert!(
                 entries(&root).is_empty(),
                 "cleanup left {:?}",
@@ -776,15 +784,15 @@ mod tests {
         with_root(|base| {
             let root = base.join("tmp");
 
-            let (err, files) = rt()
+            let err = rt()
                 .block_on(run(
                     body(Some("{\"id\":1}"), &[("a.txt", "alpha")]),
                     low_disk(),
                 ))
-                .expect_err("a file upload was accepted while the disk was low");
+                .err()
+                .expect("a file upload was accepted while the disk was low");
             assert_eq!(err, ReadError::NoSpace);
-            // Nothing landed on disk: no file recorded, no upload directory.
-            assert!(files.is_empty(), "a file was recorded despite low disk");
+            // Nothing landed on disk, not even a directory.
             assert!(
                 entries(&root).is_empty(),
                 "low disk still created {:?}",
@@ -815,21 +823,100 @@ mod tests {
                 .block_on(run(body(None, &[("photo.jpg", "second")]), generous()))
                 .unwrap();
 
-            let a = first.values().next().unwrap();
-            let b = second.values().next().unwrap();
-            assert_ne!(a, b, "two requests shared one upload path");
+            let a = first.files.values().next().unwrap();
+            let b = second.files.values().next().unwrap().clone();
+            assert_ne!(a, &b, "two requests shared one upload path");
             assert_eq!(std::fs::read_to_string(a).unwrap(), "first");
-            assert_eq!(std::fs::read_to_string(b).unwrap(), "second");
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "second");
             assert_eq!(entries(&root).len(), 2);
 
-            rt.block_on(handle_file_cleanup(&first));
+            drop(first);
             // The other request's file must survive its neighbour's cleanup.
             assert!(
-                Path::new(b).is_file(),
+                Path::new(&b).is_file(),
                 "cleanup reached into another request"
             );
-            rt.block_on(handle_file_cleanup(&second));
+            drop(second);
             assert!(entries(&root).is_empty());
+        });
+    }
+
+    /// Plugins move and delete whatever this field names, so a client that
+    /// could write it would be moving and deleting the server's files.
+    #[test]
+    fn a_client_cannot_name_the_uploaded_files_itself() {
+        let forged =
+            "{\"strstrs\":{\"multipart-files\":{\"0\":\"/etc/passwd\",\"9\":\"/etc/hosts\"}}}";
+        with_root(|_| {
+            let (itm, _uploads) = rt()
+                .block_on(run(body(Some(forged), &[]), generous()))
+                .unwrap();
+            assert!(!itm.strstrs.contains_key(UPLOADS_FIELD), "{:?}", itm);
+
+            let (itm, uploads) = rt()
+                .block_on(run(body(Some(forged), &[("a.txt", "alpha")]), generous()))
+                .unwrap();
+            assert_eq!(itm.strstrs.get(UPLOADS_FIELD), Some(&uploads.files));
+            assert_eq!(uploads.files.len(), 1);
+        });
+    }
+
+    /// Names that sanitise to nothing used to lose the upload and leave its
+    /// directory behind.
+    #[test]
+    fn an_upload_with_an_unusable_name_is_kept_under_another() {
+        with_root(|base| {
+            let root = base.join("tmp");
+            for name in ["..", ".", "/", "???", ""] {
+                let (_, uploads) = rt()
+                    .block_on(run(body(None, &[(name, "alpha")]), generous()))
+                    .unwrap();
+                let path = uploads.files["0"].clone();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha", "{}", name);
+                assert!(Path::new(&path).starts_with(&root));
+                drop(uploads);
+                assert!(entries(&root).is_empty(), "{:?} left a directory", name);
+            }
+        });
+    }
+
+    #[test]
+    fn uploads_of_one_name_in_one_request_do_not_collide() {
+        with_root(|base| {
+            let (_, uploads) = rt()
+                .block_on(run(
+                    body(None, &[("a.txt", "first"), ("a.txt", "second")]),
+                    generous(),
+                ))
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&uploads.files["0"]).unwrap(),
+                "first"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&uploads.files["1"]).unwrap(),
+                "second"
+            );
+            assert!(uploads.files["1"].ends_with("/a.txt"));
+            drop(uploads);
+            assert!(entries(&base.join("tmp")).is_empty());
+        });
+    }
+
+    /// A refusal half way through takes back what was already written.
+    #[test]
+    fn a_refused_upload_leaves_nothing_behind() {
+        with_root(|base| {
+            let limits = Limits {
+                max_bytes: 16,
+                ..generous()
+            };
+            let big = "x".repeat(64);
+            let err = rt()
+                .block_on(run(body(None, &[("a", "alpha"), ("b", &big)]), limits))
+                .err();
+            assert!(matches!(err, Some(ReadError::TooLarge(_))));
+            assert!(entries(&base.join("tmp")).is_empty());
         });
     }
 }

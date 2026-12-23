@@ -30,9 +30,8 @@ use crate::state::store::Store;
 use crate::util::crypto::constant_time_eq;
 use crate::util::crypto::get_otp_code;
 use crate::util::crypto::verify_password;
-use crate::util::multipart::{field_str, read_fields, Limits};
+use crate::util::multipart::{field_str, read_fields, FormBody, Limits};
 use actix_identity::Identity;
-use actix_multipart::Multipart;
 use actix_session::SessionExt;
 use actix_web::{web, HttpMessage, HttpRequest, HttpResponse, Responder};
 use isabelle_dm::data_model::item::Item;
@@ -63,11 +62,11 @@ fn ok_json(succeeded: bool, error: &str) -> HttpResponse {
 pub async fn gen_otp(
     _user: Option<Identity>,
     data: web::Data<State>,
-    mut payload: Multipart,
+    mut payload: FormBody,
     _req: HttpRequest,
 ) -> impl Responder {
     let srv: &crate::state::data::Data = &data.server;
-    let fields = match read_fields(&mut payload, Limits::from_data(srv)).await {
+    let fields = match read_fields(&mut payload, Limits::anonymous(srv)).await {
         Ok(f) => f,
         Err(e) => {
             error!("Could not read the gen_otp body: {}", e);
@@ -128,13 +127,13 @@ pub async fn gen_otp(
 pub async fn register(
     _user: Option<Identity>,
     data: web::Data<State>,
-    mut payload: Multipart,
+    mut payload: FormBody,
     _req: HttpRequest,
 ) -> impl Responder {
     let srv: &crate::state::data::Data = &data.server;
 
     // Take the registration details from POST data
-    let fields = match read_fields(&mut payload, Limits::from_data(srv)).await {
+    let fields = match read_fields(&mut payload, Limits::anonymous(srv)).await {
         Ok(f) => f,
         Err(e) => {
             error!("Could not read the register body: {}", e);
@@ -215,13 +214,13 @@ pub async fn register(
 pub async fn login(
     _user: Option<Identity>,
     data: web::Data<State>,
-    mut payload: Multipart,
+    mut payload: FormBody,
     req: HttpRequest,
 ) -> impl Responder {
     let srv: &crate::state::data::Data = &data.server;
 
     // Take the username/password from POST data
-    let fields = match read_fields(&mut payload, Limits::from_data(srv)).await {
+    let fields = match read_fields(&mut payload, Limits::anonymous(srv)).await {
         Ok(f) => f,
         Err(e) => {
             error!("Could not read the login body: {}", e);
