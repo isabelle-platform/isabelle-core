@@ -607,7 +607,7 @@ pub fn to_json(itm: &Item) -> Value {
 /// Escape a CSV cell.
 fn csv_cell(s: &str) -> String {
     // A cell a spreadsheet would read as a formula is defused with a quote.
-    let s = if s.starts_with(['=', '+', '-', '@']) {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         format!("'{}", s)
     } else {
         s.to_string()

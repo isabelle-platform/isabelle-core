@@ -319,12 +319,19 @@ impl Store for StoreLocal {
     }
 
     async fn del_item(&self, collection: &str, id: u64) -> bool {
-        let tmp_path = self.path.to_string() + "/" + collection + "/" + &id.to_string();
-        let path = Path::new(&tmp_path);
-        if path.exists() {
-            let _res = std::fs::remove_dir_all(tmp_path);
+        let coll_id = match self.collections.get(collection) {
+            Some(&c) => c,
+            None => return false,
+        };
+        // The directory `set_item` writes to. Leaving it behind leaves the
+        // record readable by id, and brings it back whole at the next start.
+        let dir = format!("{}/collection/{}/{}", self.path, collection, id);
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                error!("Could not remove {}: {}", dir, e);
+                return false;
+            }
         }
-        let coll_id = self.collections[collection];
         let mut items = self.items.lock();
         if let Some(coll) = items.get_mut(&coll_id) {
             if coll.contains_key(&id) {
@@ -734,5 +741,17 @@ mod tests {
         let second = rt.block_on(store.get_internals());
         assert!(second.strs.is_empty());
         assert!(store.internals_cache.lock().is_some());
+    }
+
+    /// A deleted record used to stay on disk, where a read by id still found
+    /// it and the next start brought it back.
+    #[tokio::test]
+    async fn a_deleted_item_is_gone_from_the_disk() {
+        let (dir, store) = make_store_with_items(&[1, 2]);
+        assert!(store.del_item("test", 1).await);
+        assert!(!dir.path().join("collection/test/1").exists());
+        assert!(store.get_item("test", 1).await.is_none());
+        assert!(store.get_item("test", 2).await.is_some());
+        assert!(!store.del_item("nosuch", 1).await);
     }
 }

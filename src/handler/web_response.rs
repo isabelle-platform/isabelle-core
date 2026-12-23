@@ -95,7 +95,10 @@ pub async fn conv_response(resp: WebResponse) -> HttpResponse {
                 "asc" | "sha256" | "sha512" => "text/plain; charset=utf-8",
                 _ => "application/octet-stream",
             };
-            return HttpResponse::Ok().content_type(content_type).body(data);
+            return HttpResponse::Ok()
+                .content_type(content_type)
+                .insert_header((header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+                .body(data);
         }
         WebResponse::OkFilePath(name, p) => {
             // Opened, not checked for and then opened: a file that goes away in
@@ -130,7 +133,10 @@ pub async fn conv_response(resp: WebResponse) -> HttpResponse {
         WebResponse::Forbidden => {
             return HttpResponse::Forbidden().into();
         }
-        WebResponse::NotImplemented => todo!(),
+        // Nobody implements the route the request asked for.
+        WebResponse::NotImplemented => {
+            return HttpResponse::NotFound().into();
+        }
     }
 }
 
@@ -182,5 +188,15 @@ mod tests {
         let params = &cd.parameters;
         assert!(matches!(&params[0], DispositionParam::Filename(f) if f == "_____ _1_.txt"));
         assert!(matches!(&params[1], DispositionParam::FilenameExt(_)));
+    }
+
+    #[actix_web::test]
+    async fn a_file_from_memory_is_not_sniffed_and_no_answer_is_a_404() {
+        let resp = conv_response(WebResponse::OkFile("a.txt".to_string(), b"<b>".to_vec())).await;
+        assert_eq!(header(&resp, header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+        assert_eq!(
+            conv_response(WebResponse::NotImplemented).await.status(),
+            404
+        );
     }
 }

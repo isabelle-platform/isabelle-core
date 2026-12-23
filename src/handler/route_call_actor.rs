@@ -33,9 +33,31 @@ use isabelle_plugin_api::actor::{
     CollectionReadReply, ListFilterReply, PluginHookMessage, PreEditReply,
 };
 use isabelle_plugin_api::api::WebResponse;
-use log::warn;
+use log::{error, warn};
 use std::collections::HashMap;
 use tokio::sync::oneshot;
+
+/// Whether the plugin behind `sender` is still there, asked after it dropped a
+/// reply.
+///
+/// A plugin that ignores a hook drops the reply and lives on, and that is a
+/// pass. One that died answering it did not pass anything. Its mailbox closes
+/// a moment after the reply does, while its task unwinds on another thread,
+/// hence the wait.
+async fn is_gone(sender: &tokio::sync::mpsc::Sender<PluginHookMessage>) -> bool {
+    tokio::time::timeout(std::time::Duration::from_millis(50), sender.closed())
+        .await
+        .is_ok()
+}
+
+/// What a write gets when a plugin that has a say in it is gone.
+fn plugin_gone() -> ProcessResult {
+    ProcessResult {
+        succeeded: false,
+        error: "The server cannot check this change now".to_string(),
+        data: HashMap::new(),
+    }
+}
 
 /// Pre-edit hook — fans out across all actor plugins, awaiting each reply.
 ///
@@ -79,8 +101,8 @@ pub async fn call_item_pre_edit_hook_actor(
         };
 
         if sender.send(msg).await.is_err() {
-            warn!("call_item_pre_edit_hook_actor: plugin task is gone, skipping");
-            continue;
+            error!("call_item_pre_edit_hook_actor: plugin task is gone, refusing the write");
+            return plugin_gone();
         }
 
         match reply_rx.await {
@@ -97,6 +119,9 @@ pub async fn call_item_pre_edit_hook_actor(
             }
             Err(_) => {
                 warn!("call_item_pre_edit_hook_actor: plugin dropped reply channel");
+                if is_gone(sender).await {
+                    return plugin_gone();
+                }
             }
         }
     }
@@ -132,7 +157,9 @@ pub async fn call_item_post_edit_hook_actor(
     }
 }
 
-/// Auth hook — any single deny short-circuits to `false`.
+/// Auth hook — any single deny short-circuits to `false`, and so does a
+/// plugin that is gone: the one that would have refused is the one that
+/// cannot be told apart from it.
 pub async fn call_item_auth_hook_actor(
     srv: &Data,
     hndl: &str,
@@ -155,13 +182,17 @@ pub async fn call_item_auth_hook_actor(
             reply: reply_tx,
         };
         if sender.send(msg).await.is_err() {
-            continue;
+            error!("call_item_auth_hook_actor: plugin task is gone, refusing");
+            return false;
         }
         match reply_rx.await {
             Ok(false) => return false,
             Ok(true) => {}
             Err(_) => {
                 warn!("call_item_auth_hook_actor: plugin dropped reply");
+                if is_gone(sender).await {
+                    return false;
+                }
             }
         }
     }
@@ -170,7 +201,8 @@ pub async fn call_item_auth_hook_actor(
 
 /// List filter hook — sequentially threads the items map through each
 /// actor plugin. Plugins receive the page by-value and return a possibly-
-/// mutated page; the dispatcher swaps it back into `items`.
+/// mutated page; the dispatcher swaps it back into `items`. A plugin that is
+/// gone has filtered nothing, so the page is emptied rather than shown.
 pub async fn call_item_list_filter_hook_actor(
     srv: &Data,
     hndl: &str,
@@ -191,10 +223,18 @@ pub async fn call_item_list_filter_hook_actor(
             reply: reply_tx,
         };
         if sender.send(msg).await.is_err() {
-            continue;
+            error!("call_item_list_filter_hook_actor: plugin task is gone, hiding the page");
+            items.clear();
+            return;
         }
-        if let Ok(ListFilterReply { items: out }) = reply_rx.await {
-            *items = out;
+        match reply_rx.await {
+            Ok(ListFilterReply { items: out }) => *items = out,
+            Err(_) => {
+                if is_gone(sender).await {
+                    items.clear();
+                    return;
+                }
+            }
         }
     }
 }
@@ -445,5 +485,79 @@ pub async fn call_periodic_job_hook_actor(srv: &Data, timing: &str) {
             timing: timing.to_string(),
         };
         let _ = sender.send(msg).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isabelle_plugin_api::actor::PluginRegistry;
+    use tokio::sync::mpsc;
+
+    /// How a plugin that does not answer comes not to.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Silent {
+        /// It does not know the hook and says nothing, as plugins do.
+        Ignores,
+        /// It dies on the message.
+        Dies,
+        /// It died before.
+        Dead,
+    }
+
+    fn data_with(how: Silent) -> Data {
+        let (tx, mut rx) = mpsc::channel::<PluginHookMessage>(4);
+        match how {
+            Silent::Dead => drop(rx),
+            _ => {
+                actix_rt::spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        drop(msg);
+                        if how == Silent::Dies {
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+        let mut registry = PluginRegistry::new();
+        registry.add("silent", tx);
+        let srv = Data::new();
+        assert!(srv.set_plugin_registry(registry).is_ok());
+        srv
+    }
+
+    /// A plugin that is gone may be the one that would have refused. One that
+    /// merely does not know the hook has no objection.
+    #[actix_web::test]
+    async fn a_plugin_that_is_gone_does_not_count_as_consent() {
+        for how in [Silent::Ignores, Silent::Dies, Silent::Dead] {
+            let consents = how == Silent::Ignores;
+
+            let srv = data_with(how);
+            assert_eq!(
+                call_item_auth_hook_actor(&srv, "h", &None, "note", 1, None, false).await,
+                consents
+            );
+
+            let srv = data_with(how);
+            let mut items = HashMap::from([(1, Item::new())]);
+            call_item_list_filter_hook_actor(&srv, "h", &None, "note", "", &mut items).await;
+            assert_eq!(!items.is_empty(), consents);
+
+            let srv = data_with(how);
+            let res = call_item_pre_edit_hook_actor(
+                &srv,
+                "h",
+                &None,
+                "note",
+                None,
+                &mut Item::new(),
+                DataObjectAction::Create,
+                false,
+            )
+            .await;
+            assert_eq!(res.succeeded, consents);
+        }
     }
 }

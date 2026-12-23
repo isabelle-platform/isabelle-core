@@ -302,15 +302,18 @@ impl Perimeter {
     /// `X-Forwarded-For`, through trusted proxies only.
     pub fn client(&self, peer: Option<IpAddr>, forwarded_for: &[&str]) -> Option<IpAddr> {
         let mut current = canonical(peer?);
-        let chain: Vec<IpAddr> = forwarded_for
+        let chain: Vec<Option<IpAddr>> = forwarded_for
             .iter()
             .flat_map(|h| h.split(','))
-            .filter_map(parse_forwarded_addr)
+            .map(parse_forwarded_addr)
             .collect();
         let mut left = chain.len();
         while self.trusted(current) && left > 0 {
             left -= 1;
-            current = chain[left];
+            // A trusted proxy that did not say who called it. Reading on to
+            // the left would take the address from the part of the header the
+            // caller writes, so the client is unknown instead.
+            current = chain[left]?;
         }
         Some(current)
     }
@@ -335,7 +338,7 @@ impl Perimeter {
 
 /// One entry of `X-Forwarded-For`: an address, perhaps with a port, perhaps
 /// an IPv6 one in brackets. Anything else (`unknown`, an obfuscated name)
-/// is not an address and is skipped.
+/// is not an address.
 fn parse_forwarded_addr(entry: &str) -> Option<IpAddr> {
     let e = entry.trim().trim_matches('"');
     if let Ok(ip) = e.parse::<IpAddr>() {
@@ -508,6 +511,9 @@ mod tests {
             p.client(local, &["unknown, 198.51.100.7:51000"]),
             Some(ip("198.51.100.7"))
         );
+        // The proxy did not name its caller. What stands to the left of that
+        // was written by the caller, and is not taken for an answer.
+        assert_eq!(p.client(local, &["192.0.2.2, unknown"]), None);
     }
 
     #[test]

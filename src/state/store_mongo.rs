@@ -638,8 +638,11 @@ impl Store for StoreMongo {
             match self.json_to_bson(filter).await {
                 Ok(d) => d,
                 Err(_) => {
-                    trace!("get_items: failed to parse filter, using empty: {}", filter);
-                    Document::new()
+                    // Not "no filter": the filter carries what the plugins
+                    // say this caller may see, and dropping it answers with
+                    // the whole collection.
+                    warn!("get_items: a filter of {} cannot be read", collection);
+                    return lr;
                 }
             }
         } else {
