@@ -28,8 +28,8 @@ use crate::server::user_control::*;
 use crate::state::state::*;
 use crate::state::store::Store;
 use crate::util::crypto::constant_time_eq;
-use crate::util::crypto::get_otp_code;
 use crate::util::crypto::verify_password;
+use crate::util::crypto::{get_new_salt, get_otp_code, get_password_hash};
 use crate::util::multipart::{field_str, read_fields, FormBody, Limits};
 use actix_identity::Identity;
 use actix_session::SessionExt;
@@ -264,7 +264,10 @@ pub async fn login(
             .await;
             return ok_json(false, "User is inactive");
         }
-        Local::NotAuthenticated => match directory_login(srv, &lu).await {
+        other => match match other {
+            Local::NotAuthenticated => directory_login(srv, &lu).await,
+            _ => Ok(None),
+        } {
             Ok(Some(itm)) => itm,
             Ok(None) => {
                 error!("Invalid credentials for {}", lu.username);
@@ -344,8 +347,11 @@ pub async fn login(
 /// What the password and one-time-code check established.
 enum Local {
     Authenticated(Item),
-    /// The record is here and switched off.
+    /// The credentials were right and the account is switched off.
     Inactive,
+    /// The account is switched off and the credentials were not its. Answered
+    /// like any wrong password, but the directory does not get a turn.
+    InactiveUnproven,
     /// No such record, or the credentials were not its. Deliberately one
     /// case: which of the two it was is not the caller's business, and it is
     /// also the point at which another way in gets its turn.
@@ -356,29 +362,76 @@ enum Local {
 async fn local_login(srv: &crate::state::data::Data, lu: &LoginUser) -> Local {
     let itm_real = match get_user(srv, lu.username.clone()).await {
         Some(u) => u,
-        None => return Local::NotAuthenticated,
+        None => {
+            // Checking a password takes long enough to measure, so not
+            // checking one says there is no such account.
+            check_nothing(&lu.password);
+            return Local::NotAuthenticated;
+        }
     };
-    if !itm_real.safe_bool("role_is_active", false) {
-        return Local::Inactive;
-    }
+    let active = itm_real.safe_bool("role_is_active", false);
 
     let pw = itm_real.safe_str("password", "");
-    let otp = itm_real.safe_str("otp", "");
-    let attempts = itm_real.safe_u64("otp_attempts", 0);
-
-    // An OTP is only a credential while it is fresh and unexhausted.
-    let otp_live = otp_is_live(&itm_real, now_ts());
-    let otp_ok = otp_live && constant_time_eq(otp.as_bytes(), lu.password.as_bytes());
-    let pw_ok = pw != "" && verify_password(&lu.password, &pw);
-
-    if pw_ok || otp_ok {
-        Local::Authenticated(itm_real)
+    let pw_ok = if pw.is_empty() {
+        check_nothing(&lu.password);
+        false
     } else {
-        if otp_live {
-            bump_otp_attempts(srv, itm_real.id, attempts).await;
+        verify_password(&lu.password, &pw)
+    };
+
+    // Codes are not issued to an inactive account, so there is none to try.
+    if pw_ok || (active && try_otp(srv, &itm_real, &lu.password).await) {
+        // That the account is switched off is for its owner to know, so it is
+        // said only to somebody who has proved to be that.
+        if active {
+            Local::Authenticated(itm_real)
+        } else {
+            Local::Inactive
         }
+    } else if active {
         Local::NotAuthenticated
+    } else {
+        Local::InactiveUnproven
     }
+}
+
+/// Spend the time a password check takes, and refuse.
+fn check_nothing(password: &str) {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let hash = HASH.get_or_init(|| get_password_hash("nobody", &get_new_salt()));
+    let _ = verify_password(password, hash);
+}
+
+/// Try `code` as the account's one-time code.
+///
+/// The record is read again and the outcome written back with nobody else in
+/// between. Guesses sent together would otherwise all read the same count of
+/// attempts and all be allowed, which makes the limit on them no limit.
+async fn try_otp(srv: &crate::state::data::Data, seen: &Item, code: &str) -> bool {
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    if seen.safe_str("otp", "").is_empty() {
+        return false;
+    }
+    let _guard = ONE_AT_A_TIME.lock().await;
+    let Some(now) = srv.rw.get_item("user", seen.id).await else {
+        return false;
+    };
+    // An OTP is only a credential while it is fresh and unexhausted.
+    if !otp_is_live(&now, now_ts()) {
+        return false;
+    }
+    if constant_time_eq(now.safe_str("otp", "").as_bytes(), code.as_bytes()) {
+        // Spent here and not at the end of the login, so that a second
+        // request with the same code does not find it still good.
+        let mut spent = Item::new();
+        spent.id = now.id;
+        spent.set_str("otp", "");
+        srv.rw.set_item("user", &spent, true).await;
+        return true;
+    }
+    bump_otp_attempts(srv, now.id, now.safe_u64("otp_attempts", 0)).await;
+    false
 }
 
 /// Check the same credentials against the directory, if there is one.
@@ -1150,5 +1203,63 @@ mod handler_tests {
 
         let after = store.peek("user", 1).expect("the account is still there");
         assert_eq!(after.safe_u64("otp_attempts", 0), 0);
+    }
+
+    /// That an account exists and is switched off is not for whoever merely
+    /// typed its name.
+    #[actix_web::test]
+    async fn a_deactivated_account_does_not_show_itself_to_a_wrong_password() {
+        let store = StoreMemory::with_collections(&["user"]);
+        let mut itm = account_with_password("hunter2");
+        itm.set_bool("role_is_active", false);
+        store.seed("user", itm);
+        let there = try_login(store.clone(), "admin", "wrong").await;
+        let not_there = try_login(store, "nobody", "wrong").await;
+        assert!(!there.succeeded);
+        assert_eq!(there.error, not_there.error);
+    }
+
+    /// Guesses sent together are still guesses: the limit holds for them as
+    /// it does for guesses made one after another.
+    #[actix_web::test]
+    async fn guesses_made_together_are_all_counted() {
+        let store = StoreMemory::with_collections(&["user"]);
+        store.seed("user", account_with_otp("123456", now_ts() + 600, 0));
+
+        let tries = (0..20).map(|_| try_login(store.clone(), "admin", "999999"));
+        for r in futures_util::future::join_all(tries).await {
+            assert!(!r.succeeded);
+        }
+
+        let after = store.peek("user", 1).expect("the account is still there");
+        assert_eq!(after.safe_u64("otp_attempts", 0), OTP_MAX_ATTEMPTS);
+        assert!(!try_login(store, "admin", "123456").await.succeeded);
+    }
+
+    /// A one-time code lets one login in, also when two present it at once.
+    #[actix_web::test]
+    async fn a_code_presented_twice_at_once_works_once() {
+        let store = StoreMemory::with_collections(&["user"]);
+        store.seed("user", account_with_otp("123456", now_ts() + 600, 0));
+
+        let tries = (0..8).map(|_| try_login(store.clone(), "admin", "123456"));
+        let ok = futures_util::future::join_all(tries)
+            .await
+            .iter()
+            .filter(|r| r.succeeded)
+            .count();
+        assert_eq!(ok, 1);
+    }
+
+    /// Nobody has signed in yet at these three, so none of them holds more of
+    /// a body than a sign-in form can need, whatever uploads are allowed.
+    #[actix_web::test]
+    async fn an_anonymous_form_is_small() {
+        let store = StoreMemory::with_collections(&["user"]);
+        store.seed("user", account_with_password("hunter2"));
+        let big = "x".repeat(crate::util::multipart::ANONYMOUS_FORM_BYTES + 1);
+        let r = try_login(store, "admin", &big).await;
+        assert!(!r.succeeded);
+        assert_eq!(r.error, "Malformed request");
     }
 }
