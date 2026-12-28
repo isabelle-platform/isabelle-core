@@ -13,3 +13,15 @@ actix-web = { version = "4", features = ["cookies", "rustls-0_23"] }
 isabelle-core = { path = "__CORE_PATH__" }
 # Plugins from flavours/__FLAVOUR__.json:
 __PLUGIN_DEPS__
+
+# This manifest is the root of the build, so the profiles in the core's own
+# Cargo.toml do not count here. Full debug information of some 700 dependencies
+# was nearly half of target/: ours keep file and line for backtraces, theirs
+# keep none.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+__OWN_CRATES_DEBUG__

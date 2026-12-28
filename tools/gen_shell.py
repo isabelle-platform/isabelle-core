@@ -36,6 +36,8 @@ Placeholders in the templates:
     __PLUGIN_REGISTRATIONS__ — `register_actor` call per plugin, inside the
                                `isabelle_core::run` closure (4-space-indented
                                inside the closure's body)
+    __OWN_CRATES_DEBUG__     — dev-profile override per crate of ours, which
+                               `package."*"` would otherwise count as foreign
 """
 from __future__ import annotations
 
@@ -132,12 +134,20 @@ def render(
         for p in plugins
     ]
 
+    own_crates = ["isabelle-core", "isabelle-plugin-api"]
+    own_crates += [p["name"] for p in plugins if p["name"] not in own_crates]
+    debug_lines = [
+        f'[profile.dev.package.{name}]\ndebug = "line-tables-only"\n'
+        for name in own_crates
+    ]
+
     subs = {
         "__FLAVOUR__": flavour,
         "__VERSION__": version,
         "__CORE_PATH__": core_path,
         "__PLUGIN_DEPS__": "\n".join(dep_lines),
         "__PLUGIN_REGISTRATIONS__": "\n".join(reg_lines),
+        "__OWN_CRATES_DEBUG__": "\n".join(debug_lines).rstrip("\n"),
     }
 
     cargo = cargo_tmpl
